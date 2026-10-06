@@ -72,28 +72,12 @@ def calculator(a:int,b:int,op:str):
 
 tools_map = {
     "get_weather": get_weather,
-    "calculator": calculator,
+    "calculator": calculator
 }
 
 
-def build_tool_messages(tool_calls) -> list[dict]:
-    """先把本轮所有 tool_calls 都执行完，再一次性回传给模型。"""
-    tool_messages = []
-    for tool_call in tool_calls:
-        name = tool_call.function.name
-        arg = json.loads(tool_call.function.arguments)
-        if name in tools_map:
-            result = tools_map[name](**arg)
-        else:
-            result = f"未知工具: {name}"
-        tool_messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": str(result),
-            }
-        )
-    return tool_messages
+def format_messages(messages: list) -> str:
+    return json.dumps(messages, ensure_ascii=False, indent=2)
 
 
 def main() -> None:
@@ -106,7 +90,7 @@ def main() -> None:
     while True:
         question = input("请输入问题:")
         if question == "退出":
-            print(messages)
+            print(format_messages(messages))
             break
 
         messages.append(
@@ -120,25 +104,39 @@ def main() -> None:
             messages=messages,
             tools=tools,
         )
+        while True:
+            if response.choices[0].message.tool_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": response.choices[0].message.content,
+                        "tool_calls": [
+                            tool_call.model_dump()
+                            for tool_call in response.choices[0].message.tool_calls
+                        ],
+                    }
+                )
+                for tool_call in response.choices[0].message.tool_calls:
+                    name = tool_call.function.name
+                    arg = json.loads(tool_call.function.arguments)
 
-        while response.choices[0].message.tool_calls:
-            message = response.choices[0].message
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": message.content,
-                    "tool_calls": [
-                        tool_call.model_dump() for tool_call in message.tool_calls
-                    ],
-                }
-            )
-            # 必须先回齐所有 tool 结果，再发起下一次请求
-            messages.extend(build_tool_messages(message.tool_calls))
-            response = client.chat.completions.create(
-                model="deepseek-flash",
-                messages=messages,
-                tools=tools,
-            )
+                    if name in tools_map:
+                        func = tools_map[name]
+                        result = func(**arg)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "content": str(result),
+                            }
+                        )
+                response = client.chat.completions.create(
+                    model="deepseek-flash",
+                    messages=messages,
+                    tools=tools,
+                )
+            else:
+                break
 
         response_content = response.choices[0].message.content
         messages.append(
