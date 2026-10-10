@@ -101,25 +101,42 @@ class MemoryStore:
         )
         self.conn.commit()
 
-    def get(self, user_id: str):
-        rows = self.conn.execute(
-            """
-            SELECT memory_key, memory_value, category, updated_at
-            FROM memories
-            WHERE user_id = ?
-            ORDER BY updated_at DESC
-            """,
-            (user_id,),
-        ).fetchall()
+    def get(self, user_id: str, category: str | None = None):
+        if category is not None and category not in MEMORY_CATEGORIES:
+            raise ValueError(
+                f"无效 category: {category}，"
+                f"可选值: {', '.join(MEMORY_CATEGORIES)}"
+            )
+
+        if category is None:
+            rows = self.conn.execute(
+                """
+                SELECT memory_key, memory_value, category, updated_at
+                FROM memories
+                WHERE user_id = ?
+                ORDER BY updated_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT memory_key, memory_value, category, updated_at
+                FROM memories
+                WHERE user_id = ? AND category = ?
+                ORDER BY updated_at DESC
+                """,
+                (user_id, category),
+            ).fetchall()
 
         return [
             {
                 "key": key,
                 "value": value,
-                "category": category,
+                "category": category_value,
                 "updated_at": updated_at,
             }
-            for key, value, category, updated_at in rows
+            for key, value, category_value, updated_at in rows
         ]
 
     def close(self):
@@ -155,12 +172,25 @@ def create_memory_tools():
         return f"已保存记忆：[{category}] {key} = {value}"
 
     @tool
-    def get_memory(runtime: ToolRuntime[Context]) -> str:
-        """获取当前用户保存的长期记忆（含 category 与 updated_at）。"""
+    def get_memory(
+        runtime: ToolRuntime[Context],
+        category: str = "",
+    ) -> str:
+        """获取当前用户的长期记忆。
+
+        category 可选：留空查全部；或指定
+        profile / preference / project / knowledge 按类别查询。
+        """
         user_id = runtime.context.user_id
-        memories = memory_store.get(user_id)
+        category_filter = category.strip() or None
+        try:
+            memories = memory_store.get(user_id, category_filter)
+        except ValueError as exc:
+            return str(exc)
 
         if not memories:
+            if category_filter:
+                return f"该用户暂无 category={category_filter} 的记忆"
             return "该用户暂无长期记忆"
 
         return str(memories)
@@ -205,7 +235,8 @@ def main() -> None:
 - knowledge：知识沉淀（如 spring_issue_001=某个问题的根因与解决步骤）
 
 当需要了解用户过去保存的信息时，
-可以调用 get_memory 查询。
+可以调用 get_memory 查询；
+若只要某一类，传入对应 category，否则留空查全部。
 
 不要保存一次性、临时性的信息。
 """,
