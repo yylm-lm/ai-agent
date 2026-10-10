@@ -1,242 +1,195 @@
-from openai import OpenAI
-import json
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langchain.agents import create_agent
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
 
-# 创建客户端连接
-client = OpenAI(
-    api_key="sk-389b062def1843c4b329d617ed7eae5c",
-    base_url="https://api.deepseek.com",
-)
+from langgraph.prebuilt import ToolRuntime
 
-# 定义工具属性
-tools=[
-    {
-        "type": "function",
-        "function": {
-            "name":"get_weather",
-            "description":"获取天气信息",
-            "parameters":{
-                "type": "object",
-                "properties":{
-                    "city":{
-                        "type": "string",
-                        "description":"要查询的城市名称"
-                    }
-                },
-                "required":["city"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name":"calculator",
-            "description":"对两个数进行加减乘除运算",
-            "parameters":{
-                "type": "object",
-                "properties":{
-                    "a":{
-                        "type": "number",
-                        "description":"第一个数"
-                    },
-                    "b":{
-                        "type": "number",
-                        "description":"第二个数"
-                    },
-                    "op":{
-                        "type": "string",
-                        "description":"运算符",
-                        "enum":["+","-","*","/"]
-                    }
-                },
-                "required":["a","b","op"]
-            }
-        }
-    },
-]
+load_dotenv()
 
 
+@dataclass
+class Context:
+    user_id: str
 
-# 定义工具调用的函数
-def get_weather(city):
+
+@tool
+def get_weather(city: str) -> str:
+    """获取指定城市的天气情况"""
     return f"城市{city}的天气是晴天"
 
-def calculator(a:int,b:int,op:str):
+
+@tool
+def calculator(a: int, b: int, op: str) -> str:
+    """对两个数进行加减乘除"""
     if op == "+":
-        return a + b
+        return str(a + b)
     elif op == "-":
-        return a - b
+        return str(a - b)
     elif op == "*":
-        return a * b
+        return str(a * b)
     elif op == "/":
-        return a / b
+        return str(a / b)
     else:
         return "不支持的运算符"
 
 
-class ToolRegistry:
-    def __init__(self):
-        self.tools = {}
+class MemoryStore:
 
-    def register(self,func,name,schema):
-        self.tools[name] = {
-            "func": func,
-            "schema": schema
-        }
-    def get(self,name):
-        return self.tools.get(name)
-
-register = ToolRegistry()
-
-register.register(
-    get_weather,
-    "get_weather",
-    {
-        "type": "function",
-        "function": {
-            "name":"get_weather",
-            "description":"获取天气信息",
-            "parameters":{
-                "type": "object",
-                "properties":{
-                    "city":{
-                        "type": "string",
-                        "description":"要查询的城市名称"
-                    }
-                },
-                "required":["city"]
-            }
-        }
-    })
-register.register(
-    calculator,
-    "calculator",
-    {
-        "type": "function",
-        "function": {
-            "name":"calculator",
-            "description":"对两个数进行加减乘除运算",
-            "parameters":{
-                "type": "object",
-                "properties":{
-                    "a":{
-                        "type": "number",
-                        "description":"第一个数"
-                    },
-                    "b":{
-                        "type": "number",
-                        "description":"第二个数"
-                    },
-                    "op":{
-                        "type": "string",
-                        "description":"运算符",
-                        "enum":["+","-","*","/"]
-                    }
-                },
-                "required":["a","b","op"]
-            }
-        }
-    }
-)
-# 定义工具列表
-# tools_map = {
-#     "get_weather": get_weather,
-#     "calculator": calculator
-# }
-
-
-# 系统提示词
-messages=[
-    {
-        "role": "system",
-        "content": "你是一个ai小助手。"
-    }
-]
-class ToolExecute:
-    def __init__(self,register):
-        self.register = register
-    def execute(self,tool_calls):
-        results = []
-
-        for tool_call in tool_calls:
-            name = tool_call.function.name
-            tool = self.register.get(name)
-            if tool is None:
-                result = f"工具 {name} 不存在"
-            else:
-                arg = json.loads(tool_call.function.arguments)
-                func = tool["func"]
-                result = func(**arg)
-            results.append({
-                "role":"tool",
-                "tool_call_id":tool_call.id,
-                "content":str(result)
-            })
-        return results
-
-# 批量处理工具调用
-# def execute_tools(tool_calls):
-#     results = []
-#     for tool_call in tool_calls:
-#         name = tool_call.function.name
-#         arg = json.loads(tool_call.function.arguments)
-                            
-#         if name in tools_map:
-#             func = tools_map[name]
-#             result = func(**arg)
-#         else:
-#             result = f"工具 {name} 不存在"
-#         results.append({
-#             "role":"tool",
-#             "tool_call_id":tool_call.id,
-#             "content":str(result)
-#         })
-#     return results
-execute = ToolExecute(register)
-
-# agent loop
-while True:
-    question = input("请输入问题:")
-    if question != "退出":
-        messages.append({
-            "role": "user",
-            "content": question
-        })
-        response = client.chat.completions.create(
-            model="deepseek-flash",
-            messages=messages,
-            tools=tools
+    def __init__(self, db_path="agent.db"):
+        self.conn = sqlite3.connect(
+            db_path,
+            check_same_thread=False
         )
-        while True:
-            if response.choices[0].message.tool_calls:
-                messages.append(
-                        {
-                            "role": "assistant",
-                            "content": response.choices[0].message.content,
-                            "tool_calls": [
-                                tool_call.model_dump()
-                                for tool_call in response.choices[0].message.tool_calls
-                            ]
-                        }
-                    )
-                tool_calls = response.choices[0].message.tool_calls
 
-                messages.extend(execute.execute(tool_calls))
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS memories (
+                user_id TEXT NOT NULL,
+                memory_key TEXT NOT NULL,
+                memory_value TEXT NOT NULL,
+                PRIMARY KEY (user_id, memory_key)
+            )
+        """)
 
-                response = client.chat.completions.create(
-                                model="deepseek-flash",
-                                messages=messages,
-                                tools=tools
-                            )
-            else:
-                break
-            
-        response_content = response.choices[0].message.content
-        messages.append({
-            "role": "assistant",
-            "content": response_content
-        })
-        print(response_content)
-    else:
-        print(messages)
-        exit()
-        
+        self.conn.commit()
+
+    def save(self, user_id: str, key: str, value: str):
+        self.conn.execute("""
+            INSERT OR REPLACE INTO memories
+            (user_id, memory_key, memory_value)
+            VALUES (?, ?, ?)
+        """, (user_id, key, value))
+
+        self.conn.commit()
+
+    def get(self, user_id: str):
+        rows = self.conn.execute("""
+            SELECT memory_key, memory_value
+            FROM memories
+            WHERE user_id = ?
+        """, (user_id,)).fetchall()
+
+        return {
+            key: value
+            for key, value in rows
+        }
+memory_store = MemoryStore()
+
+
+def create_memory_tools():
+
+    @tool
+    def save_memory(key: str, value: str, runtime: ToolRuntime[Context]) -> str:
+        """保存当前用户的长期记忆，例如姓名、职业、技术栈、偏好等信息。"""
+        user_id = runtime.context.user_id
+        memory_store.save(user_id, key, value)
+
+        return f"已保存记忆：{key} = {value}"
+
+    @tool
+    def get_memory(runtime: ToolRuntime[Context]) -> str:
+        """获取当前用户保存的长期记忆。"""
+        user_id = runtime.context.user_id
+        memories = memory_store.get(user_id)
+
+        if not memories:
+            return "该用户暂无长期记忆"
+
+        return str(memories)
+
+    return [save_memory, get_memory]
+
+
+model = ChatOpenAI(
+    model="deepseek-flash",
+    api_key=os.environ["DEEPSEEK_API_KEY"],
+    base_url="https://api.deepseek.com",
+)
+
+
+
+conn = sqlite3.connect(
+    "agent.db",
+    check_same_thread=False
+)
+
+checkpointer = SqliteSaver(conn)
+
+user_id = input("请输入 user_id：")
+
+session_id = input("请输入 session_id：")
+
+memory_tools = create_memory_tools()
+
+
+
+agent = create_agent(
+    model=model,
+    tools=[
+        get_weather,
+        calculator,
+        *memory_tools
+    ],
+    system_prompt="""
+你是一个 AI 小助手。
+
+当用户明确提供值得长期保存的信息时，
+可以调用 save_memory 保存。
+
+当需要了解用户过去保存的信息时，
+可以调用 get_memory 查询。
+
+不要保存一次性、临时性的信息。
+""",
+    checkpointer=checkpointer,
+    context_schema=Context
+)
+
+
+
+config = {
+    "configurable": {
+        "thread_id": session_id
+    }
+}
+
+context = Context(
+    user_id=user_id
+)
+
+
+while True:
+
+    question = input("请输入问题：")
+
+    if question == "退出":
+        break
+
+    result = agent.invoke(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": question
+                }
+            ]
+        },
+        config=config,
+        context=context
+    )
+    messages = result["messages"]
+
+    print(f"当前返回的消息数量：{len(messages)}")
+
+    for i, message in enumerate(messages):
+        print(
+            i,
+            message.type,
+            str(message.content)[:100]
+        )
+
+    print(result["messages"][-1].content)
