@@ -14,6 +14,11 @@ load_dotenv()
 MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 
 
+def make_thread_id(user_id: str, session_id: str) -> str:
+    """把 user 与 session 拼成 thread_id，避免不同用户共用同一会话状态。"""
+    return f"{user_id}:{session_id}"
+
+
 @dataclass
 class Context:
     user_id: str
@@ -468,6 +473,7 @@ def main() -> None:
         check_same_thread=False,
     )
     checkpointer = SqliteSaver(conn)
+    checkpointer.setup()
 
     user_id = input("请输入 user_id：")
     session_id = input("请输入 session_id：")
@@ -506,7 +512,7 @@ def main() -> None:
 
     config = {
         "configurable": {
-            "thread_id": session_id,
+            "thread_id": make_thread_id(user_id, session_id),
         }
     }
     context = Context(user_id=user_id)
