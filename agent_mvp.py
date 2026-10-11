@@ -1,6 +1,7 @@
 from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
 from langchain.agents import create_agent
+from langchain.agents.middleware import dynamic_prompt, wrap_model_call
 import sqlite3
 import os
 from dataclasses import dataclass
@@ -9,9 +10,13 @@ from dotenv import load_dotenv
 
 from langgraph.prebuilt import ToolRuntime
 
+from context_manager import SYSTEM_POLICY, ContextManager
+
 load_dotenv()
 
 MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
+
+context_manager = ContextManager(keep_last=20, max_related_per_category=5)
 
 
 def make_thread_id(user_id: str, session_id: str) -> str:
@@ -22,6 +27,32 @@ def make_thread_id(user_id: str, session_id: str) -> str:
 @dataclass
 class Context:
     user_id: str
+
+
+def _message_role(message) -> str:
+    if isinstance(message, dict):
+        return str(message.get("role") or message.get("type") or "")
+    return str(getattr(message, "type", "") or "")
+
+
+def _message_content(message) -> str:
+    if isinstance(message, dict):
+        content = message.get("content", "")
+    else:
+        content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    return str(content or "")
+
+
+def latest_user_query(messages) -> str:
+    for message in reversed(list(messages)):
+        role = _message_role(message)
+        if role in ("human", "user"):
+            text = _message_content(message).strip()
+            if text:
+                return text
+    return ""
 
 
 @tool
@@ -346,6 +377,22 @@ class MemoryStore:
 memory_store = MemoryStore()
 
 
+@dynamic_prompt
+def build_context_prompt(request):
+    """每轮组装：策略 + Current Task + Related Memory（不改 Checkpoint）。"""
+    user_id = request.runtime.context.user_id
+    query = latest_user_query(request.state.get("messages") or request.messages)
+    memories = context_manager.recall(user_id, query, memory_store)
+    return context_manager.assemble(SYSTEM_POLICY, memories, query)
+
+
+@wrap_model_call
+def prune_model_view(request, handler):
+    """仅裁剪送给模型的消息视图，Checkpoint 全量历史保留。"""
+    pruned = context_manager.prune(request.messages)
+    return handler(request.override(messages=pruned))
+
+
 def create_memory_tools():
 
     @tool
@@ -486,26 +533,10 @@ def main() -> None:
             calculator,
             *memory_tools,
         ],
-        system_prompt="""
-你是一个 AI 小助手。
-
-当用户明确提供值得长期保存的信息时，
-可以调用 save_memory 保存，并正确填写 category：
-- profile：用户画像（如 tech_stack=Java、Spring Boot）
-- preference：偏好（如 learning_style=希望理解原理，不只复制代码）
-- project：项目状态（如 agent_mvp_status=已接入 SQLite Checkpointer）
-- knowledge：知识沉淀（如 spring_issue_001=某个问题的根因与解决步骤）
-
-更新已有记忆时请填写 change_reason，说明变更原因。
-记忆按版本保存，不会覆盖历史。
-
-当需要了解用户当前有效记忆时，调用 get_memory；
-若只要某一类，传入对应 category，否则留空查全部。
-若要查看某 key 的历史演变，调用 get_memory_history。
-若要回退到旧内容，调用 restore_memory（会追加为新版本）。
-
-不要保存一次性、临时性的信息。
-""",
+        middleware=[
+            build_context_prompt,
+            prune_model_view,
+        ],
         checkpointer=checkpointer,
         context_schema=Context,
     )
