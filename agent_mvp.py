@@ -1,7 +1,8 @@
 from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
 from langchain.agents import create_agent
-from langchain.agents.middleware import dynamic_prompt, wrap_model_call
+from langchain.agents.middleware import wrap_model_call
+from langchain_core.messages import SystemMessage
 import sqlite3
 import os
 from dataclasses import dataclass
@@ -10,13 +11,13 @@ from dotenv import load_dotenv
 
 from langgraph.prebuilt import ToolRuntime
 
-from context_manager import SYSTEM_POLICY, ContextManager
+from context_manager import ContextManager
 
 load_dotenv()
 
 MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 
-context_manager = ContextManager(keep_last=20, max_related_per_category=5)
+context_manager = ContextManager(keep_turns=6, max_related_per_category=5)
 
 
 def make_thread_id(user_id: str, session_id: str) -> str:
@@ -27,32 +28,6 @@ def make_thread_id(user_id: str, session_id: str) -> str:
 @dataclass
 class Context:
     user_id: str
-
-
-def _message_role(message) -> str:
-    if isinstance(message, dict):
-        return str(message.get("role") or message.get("type") or "")
-    return str(getattr(message, "type", "") or "")
-
-
-def _message_content(message) -> str:
-    if isinstance(message, dict):
-        content = message.get("content", "")
-    else:
-        content = getattr(message, "content", "")
-    if isinstance(content, str):
-        return content
-    return str(content or "")
-
-
-def latest_user_query(messages) -> str:
-    for message in reversed(list(messages)):
-        role = _message_role(message)
-        if role in ("human", "user"):
-            text = _message_content(message).strip()
-            if text:
-                return text
-    return ""
 
 
 @tool
@@ -377,20 +352,21 @@ class MemoryStore:
 memory_store = MemoryStore()
 
 
-@dynamic_prompt
-def build_context_prompt(request):
-    """每轮组装：策略 + Current Task + Related Memory（不改 Checkpoint）。"""
-    user_id = request.runtime.context.user_id
-    query = latest_user_query(request.state.get("messages") or request.messages)
-    memories = context_manager.recall(user_id, query, memory_store)
-    return context_manager.assemble(SYSTEM_POLICY, memories, query)
-
-
 @wrap_model_call
-def prune_model_view(request, handler):
-    """仅裁剪送给模型的消息视图，Checkpoint 全量历史保留。"""
-    pruned = context_manager.prune(request.messages)
-    return handler(request.override(messages=pruned))
+def apply_context_manager(request, handler):
+    """ContextManager.prepare：裁剪视图 + 召回 + 组装 system（不改 Checkpoint）。"""
+    source_messages = request.state.get("messages") or request.messages
+    prepared = context_manager.prepare(
+        source_messages,
+        request.runtime.context.user_id,
+        memory_store,
+    )
+    return handler(
+        request.override(
+            messages=prepared["messages"],
+            system_message=SystemMessage(content=prepared["system"]),
+        )
+    )
 
 
 def create_memory_tools():
@@ -534,8 +510,7 @@ def main() -> None:
             *memory_tools,
         ],
         middleware=[
-            build_context_prompt,
-            prune_model_view,
+            apply_context_manager,
         ],
         checkpointer=checkpointer,
         context_schema=Context,

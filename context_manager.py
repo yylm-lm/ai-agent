@@ -17,7 +17,7 @@ SYSTEM_POLICY = """
 ## 该看什么
 - ## Related Memory 已注入本轮相关长期记忆；能据此回答就不要再调 get_memory。
 - 只有需要更细的 project/knowledge，或要看历史版本时，才调用 get_memory / get_memory_history。
-- 近期对话已由系统裁剪为窗口，请基于当前可见上下文作答。
+- 近期对话已按完整轮次裁剪，请基于当前可见上下文作答。
 
 ## 何时调工具
 - 算数 → calculator；天气 → get_weather；不要编造结果。
@@ -46,23 +46,91 @@ STOP_TOKENS = {
 }
 
 
+def message_role(message: Any) -> str:
+    if isinstance(message, dict):
+        return str(message.get("role") or message.get("type") or "")
+    return str(getattr(message, "type", "") or "")
+
+
+def message_content(message: Any) -> str:
+    if isinstance(message, dict):
+        content = message.get("content", "")
+    else:
+        content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    return str(content or "")
+
+
+def is_user_message(message: Any) -> bool:
+    return message_role(message) in ("human", "user")
+
+
+def latest_user_query(messages: list[Any]) -> str:
+    for message in reversed(list(messages)):
+        if is_user_message(message):
+            text = message_content(message).strip()
+            if text:
+                return text
+    return ""
+
+
 class ContextManager:
     def __init__(
         self,
-        keep_last: int = 20,
+        keep_turns: int = 6,
+        keep_last: int | None = None,
         max_related_per_category: int = 5,
     ):
-        self.keep_last = keep_last
+        # keep_last 仅作兼容：若传入则按「约每轮 4 条」粗算轮次
+        if keep_last is not None:
+            keep_turns = max(1, (keep_last + 3) // 4) if keep_last > 0 else 0
+        self.keep_turns = keep_turns
         self.max_related_per_category = max_related_per_category
 
-    def prune(self, messages: list[Any], keep_last: int | None = None) -> list[Any]:
-        """只返回近期消息视图，不修改 Checkpoint 中的全量历史。"""
-        n = self.keep_last if keep_last is None else keep_last
-        if n < 0:
-            raise ValueError("keep_last must be >= 0")
-        if len(messages) <= n:
+    def prune(
+        self,
+        messages: list[Any],
+        keep_turns: int | None = None,
+        keep_last: int | None = None,
+    ) -> list[Any]:
+        """按完整 user 轮次裁剪视图，不修改 Checkpoint 全量历史。
+
+        keep_last 兼容旧调用：
+        - keep_last=0 → 空列表（修复 messages[-0:] 返回全量的 bug）
+        - keep_last>0 → 粗算为 keep_turns 后按轮次裁剪
+        """
+        if keep_last is not None:
+            if keep_last < 0:
+                raise ValueError("keep_last must be >= 0")
+            if keep_last == 0:
+                return []
+            turns = max(1, (keep_last + 3) // 4)
+        else:
+            turns = self.keep_turns if keep_turns is None else keep_turns
+
+        if turns < 0:
+            raise ValueError("keep_turns must be >= 0")
+        if turns == 0:
+            return []
+
+        user_indexes = [
+            i for i, message in enumerate(messages) if is_user_message(message)
+        ]
+        if not user_indexes:
+            # 没有 user 消息时退回条数尾窗，并正确处理 0
+            n = turns * 4
+            if n == 0:
+                return []
+            if len(messages) <= n:
+                return list(messages)
+            return list(messages[-n:])
+
+        if len(user_indexes) <= turns:
             return list(messages)
-        return list(messages[-n:])
+
+        start = user_indexes[-turns]
+        return list(messages[start:])
 
     @staticmethod
     def tokenize(text: str) -> set[str]:
@@ -102,14 +170,11 @@ class ContextManager:
             if category in ("project", "knowledge"):
                 blob = f"{item['key']} {item['value']}"
                 overlap = query_tokens & self.tokenize(blob)
-                # 至少命中一个非停用词；优先 key 子串命中
                 key_hit = item["key"].lower() in (query or "").lower() or any(
                     t in item["key"].lower() for t in query_tokens if len(t) >= 3
                 )
-                if key_hit or len(overlap) >= 1:
-                    # 若只有极弱重叠且 key 未命中，要求更强：overlap 含长度>=3 的 token
-                    if key_hit or any(len(t) >= 3 for t in overlap):
-                        related.append(item)
+                if key_hit or any(len(t) >= 3 for t in overlap):
+                    related.append(item)
 
         capped: list[dict] = []
         counts: dict[str, int] = {}
@@ -144,3 +209,22 @@ class ContextManager:
                     f"- [{item['category']}] {item['key']} = {item['value']}"
                 )
         return "\n".join(lines)
+
+    def prepare(
+        self,
+        messages: list[Any],
+        user_id: str,
+        store: Any,
+        system_policy: str = SYSTEM_POLICY,
+    ) -> dict[str, Any]:
+        """一次完成：裁剪视图 + 召回 + 组装（供模型调用前使用）。"""
+        query = latest_user_query(messages)
+        recent = self.prune(messages)
+        memories = self.recall(user_id, query, store)
+        system = self.assemble(system_policy, memories, query)
+        return {
+            "messages": recent,
+            "system": system,
+            "query": query,
+            "memories": memories,
+        }
