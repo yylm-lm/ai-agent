@@ -1,0 +1,26 @@
+# Direct dependencies of this project, derived from the imports in
+# agent_mvp.py and graph.py.
+#
+# Install:
+#   .\venv\Scripts\python.exe -m pip install -r requirements.txt
+#
+# Versions are pinned to the set verified working in venv/.
+# Keep this file ASCII-only: pip reads it using the system locale encoding,
+# and non-ASCII comments break `pip install -r` on a GBK/cp936 Windows box.
+#
+# Note: langchain 1.x differs substantially from 0.x in its create_agent and
+# middleware APIs. Run evals/ before bumping a major version.
+
+# Model access (DeepSeek via its OpenAI-compatible endpoint)
+langchain==1.4.3
+langchain-core==1.6.7
+langchain-openai==1.6.7
+
+# Agent construction and the LangGraph state machine
+langgraph==1.2.14
+
+# Session checkpoint persistence (SqliteSaver)
+langgraph-checkpoint-sqlite==3.1.1
+
+# Loads DEEPSEEK_API_KEY from .env
+python-dotenv==1.2.4

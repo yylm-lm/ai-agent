@@ -32,6 +32,7 @@
 | `context_manager.py` | 上下文管理：`prune` / `recall` / `assemble` / `prepare` |
 | `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
 | `agent.md` | 个人开发规范（改完要测、测完提交） |
+| `requirements.txt` | 直接依赖清单（已钉版本，**纯 ASCII**，见 10.2） |
 | `.env` | `DEEPSEEK_API_KEY`（本地密钥，**已被 git 忽略、不在版本库里**） |
 | `.gitignore` | 忽略 `.env` / `__pycache__` / `*.db` / `.idea` / `venv` |
 | `agent.db` | SQLite：Checkpoint 表 + `memories` 长期记忆表（本地数据，不入库） |
@@ -175,9 +176,58 @@ def apply_context_manager(request, handler):
 
 - `model`：DeepSeek
 - `tools`：天气、计算器、记忆工具
-- `middleware`：Context Manager
+- `middleware`：Context Manager + **工具错误处理**
 - `checkpointer`：会话持久化
 - `context_schema`：传入 `user_id`
+
+### 6.6 工具错误处理（`on_tool_error`）
+
+工具抛异常时，**是否让对话崩掉**取决于异常发生在哪一关：
+
+```text
+模型发出 tool_call
+      ↓
+【关卡1】参数绑定 + 校验（pydantic）
+      ↓   这里出错 → 框架自动转成 ToolMessage(status="error")，模型能看到
+【关卡2】执行工具函数体
+      ↓   这里出错 → 异常向上抛；没人接 = 整个 invoke 崩掉
+返回 ToolMessage
+```
+
+实测对照（`calculator`）：
+
+| 输入 | 出错的关卡 | 结果 |
+|------|-----------|------|
+| 传小数 `1.5` | 关卡1 | ✅ 未崩，返回 error（框架处理） |
+| 缺参数 | 关卡1 | ✅ 未崩，返回 error（框架处理） |
+| 非法运算符 `%` | 关卡2，但代码自己返回了文案 | ✅ 未崩 |
+| **`1 / 0`** | **关卡2，无人处理** | ❌ **修复前：整个对话崩掉** |
+
+**修法**：挂 `ToolErrorMiddleware(on_error=on_tool_error)`，
+把「可自愈」的异常转成给模型看的错误消息：
+
+```python
+RECOVERABLE_TOOL_ERRORS = (
+    ZeroDivisionError, ValueError, TypeError,
+    KeyError, IndexError, OverflowError,
+)
+
+def on_tool_error(exc, request):
+    if not isinstance(exc, RECOVERABLE_TOOL_ERRORS):
+        return None          # 其余异常照常抛出，不被静默吞掉
+    return f"工具 {name} 执行失败：{type(exc).__name__}: {exc}。请检查入参后重试。"
+```
+
+修复后模型能**看到错误并自行反应**（这就是「错误恢复」）：
+
+```text
+ToolMessage status=error: 工具 calculator 执行失败：ZeroDivisionError...
+最终回复：除零不能算
+```
+
+**为什么不全兜住**：框架把处理设计成 opt-in——它无法区分「用户输入问题」
+（该告诉模型）和「你的代码有 bug」（该炸出来让你修）。若把所有异常都塞给
+模型，你的 bug 会被静默吞掉，模型还会一本正经地瞎猜。所以只兜预期内的类型。
 
 ---
 
@@ -291,12 +341,14 @@ START → check ──(route)──┬─ "天气" 在 message 里 → weather �
 
 ```powershell
 python -m venv venv
-.\venv\Scripts\python.exe -m pip install `
-    langchain langchain-openai langgraph `
-    langgraph-checkpoint-sqlite python-dotenv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 再手动创建 `.env`（**不要**从仓库里找，它已被忽略）。
+
+> **`requirements.txt` 必须保持纯 ASCII**。
+> pip 用系统区域编码读取该文件；本机是 GBK(cp936)，
+> 中文注释会让 `pip install -r` 直接抛 `UnicodeDecodeError`（实测过）。
 
 按提示输入：
 
@@ -305,6 +357,9 @@ python -m venv venv
 3. 循环输入问题；输入 `退出` 结束
 
 依赖要点：`openai` / `langchain` / `langchain-openai` / `langgraph` / `langgraph-checkpoint-sqlite` / `python-dotenv`。
+
+> **环境要统一**：venv 是 langchain 1.4.3，系统全局 Python 是 1.2.15。
+> 两个版本并存会出现「这里能跑、那里不能跑」，建议一律用 `venv`。
 
 ---
 

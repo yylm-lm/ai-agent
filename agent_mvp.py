@@ -1,7 +1,10 @@
 from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
 from langchain.agents import create_agent
-from langchain.agents.middleware import wrap_model_call
+from langchain.agents.middleware import (
+    ToolErrorMiddleware,
+    wrap_model_call,
+)
 from langchain_core.messages import SystemMessage
 import sqlite3
 import os
@@ -369,6 +372,38 @@ def apply_context_manager(request, handler):
     )
 
 
+# 工具执行时「可自愈」的异常类型。
+# 这些通常是入参问题（如除零、类型不对、键不存在），模型看到错误后能改；
+# 其余异常（框架 bug、IO 失败等）不在此列，会照常抛出，避免被静默吞掉。
+RECOVERABLE_TOOL_ERRORS = (
+    ZeroDivisionError,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    OverflowError,
+)
+
+
+def on_tool_error(exc: Exception, request) -> str | None:
+    """把「可自愈」的工具异常转成给模型看的错误消息。
+
+    返回字符串 → 框架包成 ToolMessage(status="error")，模型能据此改正并重试。
+    返回 None   → 异常照常向上抛出（这是该被发现的错误，不掩盖）。
+
+    注意：参数校验失败（缺参、类型不符）由框架在工具执行前处理，
+    不会走到这里；本函数只兜「函数体执行期间」的运行时异常。
+    """
+    if not isinstance(exc, RECOVERABLE_TOOL_ERRORS):
+        return None
+
+    tool_name = request.tool_call.get("name", "unknown")
+    return (
+        f"工具 {tool_name} 执行失败：{type(exc).__name__}: {exc}。"
+        f"请检查入参后重试；若无法完成，请如实告知用户。"
+    )
+
+
 def create_memory_tools():
 
     @tool
@@ -511,6 +546,7 @@ def main() -> None:
         ],
         middleware=[
             apply_context_manager,
+            ToolErrorMiddleware(on_error=on_tool_error),
         ],
         checkpointer=checkpointer,
         context_schema=Context,
