@@ -1,0 +1,249 @@
+# Agent MVP 架构说明
+
+本文档说明本仓库 Agent 学习项目的**文件结构**与**运行逻辑**。
+
+---
+
+## 1. 项目定位
+
+这是一个 Python Agent 学习 MVP，技术栈大致为：
+
+- 模型：DeepSeek（OpenAI 兼容接口，`ChatOpenAI`）
+- Agent：LangChain `create_agent`
+- 会话持久化：LangGraph `SqliteSaver`（Checkpoint）
+- 长期记忆：自研 `MemoryStore`（SQLite `memories` 表，带分类与版本）
+- 上下文控制：自研 `ContextManager`（决定每轮模型「看见」什么）
+
+目标不是堆框架，而是搞清楚三件事：
+
+1. **该记住什么**（长期记忆）
+2. **当前该看什么**（对话窗口 + 记忆召回）
+3. **何时调工具**（天气 / 计算 / 记忆读写）
+
+---
+
+## 2. 文件结构
+
+| 路径 | 作用 |
+|------|------|
+| `agent_mvp.py` | 主程序：模型、工具、MemoryStore、Agent 组装、对话循环 |
+| `context_manager.py` | 上下文管理：`prune` / `recall` / `assemble` / `prepare` |
+| `graph.py` | 早期 LangGraph 条件分支练习（与主 Agent 相对独立） |
+| `agent.md` | 个人开发规范（改完要测、测完提交） |
+| `.env` | `DEEPSEEK_API_KEY`（本地密钥，勿提交） |
+| `agent.db` | SQLite：Checkpoint 表 + `memories` 长期记忆表 |
+| `ARCHITECTURE.md` | 本文档 |
+
+---
+
+## 3. 三层存储（核心设计）
+
+```text
+┌──────────────────────────────────────────────┐
+│  Checkpoint（SqliteSaver）                    │
+│  键：thread_id = "{user_id}:{session_id}"    │
+│  存：本会话完整 messages（全量历史）            │
+└──────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────┐
+│  MemoryStore（memories 表）                   │
+│  键：user_id                                 │
+│  存：跨会话事实（分类 + 版本，可回溯）           │
+└──────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────┐
+│  ContextManager（不落库，每轮临时计算）          │
+│  决定：这一次模型该看哪些对话 + 哪些记忆          │
+└──────────────────────────────────────────────┘
+```
+
+**原则：存全量 ≠ 给模型看全量。**
+
+- Checkpoint / MemoryStore 负责「存」
+- Context Manager 负责「本轮视图」
+- 为了省 token，**不要删除 Checkpoint 里的历史**；只缩短送给模型的那一份
+
+---
+
+## 4. 身份与隔离
+
+| 概念 | 作用 |
+|------|------|
+| `user_id` | 用户身份；长期记忆按它隔离 |
+| `session_id` | 一次会话名 |
+| `thread_id` | `f"{user_id}:{session_id}"`，会话 Checkpoint 按它隔离 |
+| `Context` | 运行时上下文，目前主要带 `user_id` 给工具用 |
+
+效果：
+
+- 不同 `user_id`、相同 `session_id` → **不会串会话**
+- 同一 `user_id`、换 `session_id` → 会话历史不同，但**长期记忆仍在**
+
+---
+
+## 5. 一轮对话怎么走
+
+```text
+用户输入问题
+    ↓
+agent.invoke（只追加本轮 user 消息）
+    ↓
+Checkpointer 加载该 thread 的全量 messages
+    ↓
+middleware: apply_context_manager
+    → ContextManager.prepare()
+        1) prune   按完整 user 轮次裁剪近期对话
+        2) recall  召回相关长期记忆
+        3) assemble 拼 system（策略 + Current Task + Related Memory）
+    ↓
+模型基于「裁剪后的对话 + 组装好的 system」思考
+    ↓
+可选：调用工具（天气 / 计算器 / 记忆读写）
+    ↓
+结果写回 Checkpoint；若 save_memory 则写入 memories 表
+    ↓
+打印最终回复
+```
+
+对应入口：`agent_mvp.py` 中的 `main()`。
+
+---
+
+## 6. `agent_mvp.py` 模块说明
+
+### 6.1 普通工具
+
+- `get_weather(city)`：模拟查天气
+- `calculator(a, b, op)`：四则运算
+
+### 6.2 `MemoryStore`（长期记忆）
+
+表字段要点：
+
+- `user_id` / `memory_key` / `memory_value`
+- `category`：`profile` | `preference` | `project` | `knowledge`
+- `version` / `is_current` / `created_at` / `updated_at` / `change_reason`
+
+行为：
+
+| 方法 | 含义 |
+|------|------|
+| `save` | 追加新版本；内容未变则跳过；旧版 `is_current=0` |
+| `get` | 只返回 `is_current=1`；可按 `category` 过滤 |
+| `get_history` | 返回某 key 全部版本 |
+| `restore` | 把历史版本内容再存成新版本（不删历史） |
+
+### 6.3 记忆工具（给 Agent 调）
+
+由 `create_memory_tools()` 提供：
+
+- `save_memory`
+- `get_memory`
+- `get_memory_history`
+- `restore_memory`
+
+工具通过 `ToolRuntime[Context]` 读取当前 `user_id`。
+
+### 6.4 Context Manager 接线
+
+```python
+@wrap_model_call
+def apply_context_manager(request, handler):
+    prepared = context_manager.prepare(...)
+    return handler(request.override(
+        messages=prepared["messages"],
+        system_message=SystemMessage(content=prepared["system"]),
+    ))
+```
+
+挂在 `create_agent(..., middleware=[apply_context_manager])`。
+
+含义：每次真正调 LLM 前，强制走一遍 `prepare`，只改**本次请求视图**，不改 Checkpoint 全量状态。
+
+### 6.5 Agent 组装
+
+`create_agent` 组合了：
+
+- `model`：DeepSeek
+- `tools`：天气、计算器、记忆工具
+- `middleware`：Context Manager
+- `checkpointer`：会话持久化
+- `context_schema`：传入 `user_id`
+
+---
+
+## 7. `context_manager.py` 模块说明
+
+| 方法 | 作用 |
+|------|------|
+| `prune` | 按 **user 轮次**裁剪；一轮 = 从某条 user 到下一条 user 之前的所有消息（含 tool 链）。`keep_last=0` 返回空列表（避免 Python `messages[-0:]` 返回全量的坑） |
+| `recall` | 必带 `profile`/`preference`；`project`/`knowledge` 用关键词命中；有停用词过滤 |
+| `assemble` | 拼 system：策略文案 + `## Current Task` + `## Related Memory` |
+| `prepare` | 上面三步打包，返回 `messages` / `system` / `query` / `memories` |
+
+`SYSTEM_POLICY` 里写清了模型应遵守的：
+
+- 该记住什么 / 不该记什么
+- 已注入记忆时少查 `get_memory`
+- 何时必须调计算器 / 天气 / 记忆工具
+
+默认配置：`keep_turns=6`，每类相关记忆最多 5 条。
+
+---
+
+## 8. 记忆分类约定
+
+| category | 含义 | 示例 key |
+|----------|------|----------|
+| `profile` | 用户画像 | `tech_stack` |
+| `preference` | 偏好习惯 | `learning_style` |
+| `project` | 项目状态 | `agent_mvp_status` |
+| `knowledge` | 可复用知识 | `spring_issue_001` |
+
+分类由模型在调用 `save_memory` 时填写，而不是用户手工选 UI。
+
+---
+
+## 9. 运行方式
+
+```powershell
+# 在项目目录
+# .env 中配置：DEEPSEEK_API_KEY=sk-...
+
+py .\agent_mvp.py
+```
+
+按提示输入：
+
+1. `user_id`
+2. `session_id`
+3. 循环输入问题；输入 `退出` 结束
+
+依赖要点：`openai` / `langchain` / `langchain-openai` / `langgraph` / `langgraph-checkpoint-sqlite` / `python-dotenv`。
+
+---
+
+## 10. 调试时注意
+
+- 打印 `result["messages"]` 可能很长：那是 **Checkpoint 全量**，正常。
+- 模型实际看到的是 `prepare` 之后的裁剪视图，默认不会完整打在控制台。
+- 想验证 Context Manager：
+  1. 同 `user_id` 先存 `tech_stack`，新 session 直接问技术栈（应能靠注入回答）
+  2. 分别存 Spring / Redis 知识，只问 Spring 时召回应偏向 Spring
+
+---
+
+## 11. 学习演进路径（本仓库已覆盖）
+
+1. LLM API 单轮调用  
+2. 手写 tool loop → `create_agent`  
+3. Checkpointer 会话记忆  
+4. 长期记忆：分类 → 按类查询 → 版本管理  
+5. 会话隔离（`setup` + `user_id:session_id`）  
+6. Context Manager：记什么 / 看什么 / 何时调工具  
+
+---
+
+## 12. 一句话总览
+
+> **Agent 负责想和调工具；Checkpoint 记住「这场聊天说了啥」；MemoryStore 记住「这个人长期是谁」；Context Manager 决定「这一次模型该看哪一段聊天和哪几条记忆」。**
