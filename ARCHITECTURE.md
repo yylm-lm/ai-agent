@@ -32,9 +32,16 @@
 | `context_manager.py` | 上下文管理：`prune` / `recall` / `assemble` / `prepare` |
 | `graph.py` | 早期 LangGraph 条件分支练习（与主 Agent 相对独立） |
 | `agent.md` | 个人开发规范（改完要测、测完提交） |
-| `.env` | `DEEPSEEK_API_KEY`（本地密钥，勿提交） |
-| `agent.db` | SQLite：Checkpoint 表 + `memories` 长期记忆表 |
+| `.env` | `DEEPSEEK_API_KEY`（本地密钥，**已被 git 忽略、不在版本库里**） |
+| `.gitignore` | 忽略 `.env` / `__pycache__` / `*.db` / `.idea` / `venv` |
+| `agent.db` | SQLite：Checkpoint 表 + `memories` 长期记忆表（本地数据，不入库） |
+| `venv/` | 项目虚拟环境（本地，不入库） |
 | `ARCHITECTURE.md` | 本文档 |
+
+> **密钥约定**：`.env` 只存在本地，永不提交。
+> 已执行 `git rm --cached .env` 使其脱离版本控制；`.gitignore` 第 1 行 `.env` 生效。
+> 注意：`.gitignore` **对已跟踪文件无效**，所以必须先 `git rm --cached` 才会真正被忽略。
+> 如需在新机器上运行，手动创建 `.env` 并写入 `DEEPSEEK_API_KEY=sk-...`。
 
 ---
 
@@ -208,12 +215,28 @@ def apply_context_manager(request, handler):
 
 ## 9. 运行方式
 
+### 9.1 推荐：用项目 venv
+
 ```powershell
 # 在项目目录
 # .env 中配置：DEEPSEEK_API_KEY=sk-...
 
-py .\agent_mvp.py
+.\venv\Scripts\python.exe .\agent_mvp.py
 ```
+
+`venv/` 已装齐全部依赖（含 `python-dotenv`），PyCharm 的解释器也指向它，
+所以 IDE 里直接点运行即可。
+
+### 9.2 首次在新机器上准备环境
+
+```powershell
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install `
+    langchain langchain-openai langgraph `
+    langgraph-checkpoint-sqlite python-dotenv
+```
+
+再手动创建 `.env`（**不要**从仓库里找，它已被忽略）。
 
 按提示输入：
 
@@ -232,6 +255,28 @@ py .\agent_mvp.py
 - 想验证 Context Manager：
   1. 同 `user_id` 先存 `tech_stack`，新 session 直接问技术栈（应能靠注入回答）
   2. 分别存 Spring / Redis 知识，只问 Spring 时召回应偏向 Spring
+
+### 10.1 已知问题：纯中文短词召回失效（待修）
+
+`recall` 判定 `project`/`knowledge` 是否命中时，要求 overlap token **长度 ≥ 3**：
+
+```python
+if key_hit or any(len(t) >= 3 for t in overlap):
+```
+
+但 `tokenize` 对中文产生的是 **二元组（bigram），长度恰好 = 2**，
+永远过不了 `>= 3` 这道门槛。后果：
+
+| 查询 | 记忆 key | 是否召回 |
+|------|----------|----------|
+| `穿透怎么处理` | `redis_穿透` | ❌ 召回不到 |
+| `循环依赖是什么原因` | `spring_循环依赖` | ❌ 召回不到 |
+| `jvm调优` | `jvm_调优` | ✅ 命中（`jvm` 是 3 字符） |
+
+即：**key 里含英文/数字的能兜住，纯中文 key 基本失效**。
+`profile` / `preference` 不受影响（它们是无条件注入的基线）。
+
+临时规避：记忆 key 尽量带上英文或数字前缀（如 `redis_穿透`、`jvm_调优`）。
 
 ---
 
