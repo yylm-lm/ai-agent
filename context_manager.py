@@ -45,6 +45,14 @@ STOP_TOKENS = {
     "根因",
 }
 
+# 召回阈值（见 ContextManager._is_related）
+# MATCH_RATIO：提问与记忆的匹配单元重合度下限。
+#   实测正例通过值均为 1.00，反例最高 0.20，取 0.5 留足两侧余量。
+MATCH_RATIO = 0.5
+# MIN_QUERY_UNITS：提问至少要有几个匹配单元才启用比例判定。
+#   防止 "缓存" 这类极短提问分母为 1、命中即 100% 而误召回无关记忆。
+MIN_QUERY_UNITS = 3
+
 
 def message_role(message: Any) -> str:
     if isinstance(message, dict):
@@ -150,6 +158,80 @@ class ContextManager:
                 tokens.add(part)
         return tokens
 
+    @staticmethod
+    def match_units(text: str) -> set[str]:
+        """查询侧匹配单元：中文→二元组，拉丁/数字→整词。
+
+        与 tokenize 的区别：**不保留整串中文**。
+        tokenize 会把 "循环依赖是什么原因" 整句留成一个 9 字 token，
+        而记忆侧对应的是 "循环依赖"（4 字），两者永远对不上；
+        真正能重叠的只有二元组，所以这里只取二元组，避免污染分母。
+        """
+        text = (text or "").lower()
+        units: set[str] = set()
+        for part in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", text):
+            if re.fullmatch(r"[\u4e00-\u9fff]+", part):
+                for i in range(len(part) - 1):
+                    bi = part[i : i + 2]
+                    if bi not in STOP_TOKENS:
+                        units.add(bi)
+            elif len(part) >= 2 and part not in STOP_TOKENS:
+                units.add(part)
+        return units
+
+    @staticmethod
+    def memory_terms(text: str) -> set[str]:
+        """记忆侧「词」：按分隔符和中英边界切开，保留长度 >= 2 的片段。
+
+        例："spring_循环依赖" → {"spring", "循环依赖"}
+        用于判断「记忆里的词是否原样出现在用户提问里」。
+        """
+        terms: set[str] = set()
+        for chunk in re.split(r"[^a-z0-9\u4e00-\u9fff]+", (text or "").lower()):
+            if not chunk:
+                continue
+            for piece in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", chunk):
+                if len(piece) >= 2 and piece not in STOP_TOKENS:
+                    terms.add(piece)
+        return terms
+
+    def _is_related(self, query: str, key: str, value: str) -> bool:
+        """判断一条 project/knowledge 记忆是否与本次提问相关。
+
+        三条信号，任一成立即算相关：
+
+        1. **原样命中**：记忆里的某个词直接出现在提问里。
+           最强信号，且对中文天然有效（"循环依赖" in "循环依赖是什么原因"）。
+        2. **片段命中**：提问本身就是 key 里某个词的一部分（用户只打了半截，
+           如 "循环依"、"缓存穿"）。要求提问长度 >= 2，避免单字乱命中。
+        3. **重叠比例**：提问与记忆的匹配单元重合度 >= MATCH_RATIO。
+           要求提问至少有 MIN_QUERY_UNITS 个单元——否则像 "缓存" 这种
+           极短提问，分母只有 1，命中 1 个就是 100%，会误召回。
+
+        背景：原先只靠「重叠 token 长度 >= 3」，而中文二元组长度恒为 2，
+        导致纯中文 key 几乎永远召不回（见 ARCHITECTURE.md 11.1）。
+        """
+        q = (query or "").lower()
+        if not q:
+            return False
+
+        # 信号 1：记忆词原样出现在提问里
+        if any(t in q for t in self.memory_terms(key) | self.memory_terms(value)):
+            return True
+
+        # 信号 2：提问是 key 词的片段（至少 2 字）
+        if len(q) >= 2 and any(
+            len(t) >= 2 and q in t for t in self.memory_terms(key)
+        ):
+            return True
+
+        # 信号 3：重叠比例
+        query_units = self.match_units(query)
+        if len(query_units) < MIN_QUERY_UNITS:
+            return False
+        overlap = query_units & self.match_units(f"{key} {value}")
+        return len(overlap) / len(query_units) >= MATCH_RATIO
+
     def recall(
         self,
         user_id: str,
@@ -158,7 +240,6 @@ class ContextManager:
     ) -> list[dict]:
         """profile/preference 基线 + project/knowledge 关键词命中。"""
         memories = store.get(user_id)
-        query_tokens = self.tokenize(query)
         baseline: list[dict] = []
         related: list[dict] = []
 
@@ -168,12 +249,7 @@ class ContextManager:
                 baseline.append(item)
                 continue
             if category in ("project", "knowledge"):
-                blob = f"{item['key']} {item['value']}"
-                overlap = query_tokens & self.tokenize(blob)
-                key_hit = item["key"].lower() in (query or "").lower() or any(
-                    t in item["key"].lower() for t in query_tokens if len(t) >= 3
-                )
-                if key_hit or any(len(t) >= 3 for t in overlap):
+                if self._is_related(query, item["key"], item["value"]):
                     related.append(item)
 
         capped: list[dict] = []
