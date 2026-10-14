@@ -30,7 +30,7 @@
 |------|------|
 | `agent_mvp.py` | 主程序：模型、工具、MemoryStore、Agent 组装、对话循环 |
 | `context_manager.py` | 上下文管理：`prune` / `recall` / `assemble` / `prepare` |
-| `graph.py` | 早期 LangGraph 条件分支练习（与主 Agent 相对独立） |
+| `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
 | `agent.md` | 个人开发规范（改完要测、测完提交） |
 | `.env` | `DEEPSEEK_API_KEY`（本地密钥，**已被 git 忽略、不在版本库里**） |
 | `.gitignore` | 忽略 `.env` / `__pycache__` / `*.db` / `.idea` / `venv` |
@@ -200,7 +200,37 @@ def apply_context_manager(request, handler):
 
 ---
 
-## 8. 记忆分类约定
+## 8. `graph.py` 模块说明（LangGraph 条件分支练习）
+
+与主 Agent **相互独立**的一个最小示例，用来单独理解 LangGraph 的
+「节点 + 条件边」写法，不涉及模型和工具。
+
+```text
+START → check ──(route)──┬─ "天气" 在 message 里 → weather → END
+                         └─ 否则                → normal  → END
+```
+
+| 组成 | 说明 |
+|------|------|
+| `State` | `TypedDict`，只有一个 `message: str` 字段 |
+| `check` | 直通节点，本身不改状态（留作后续插入判断逻辑的位置） |
+| `route` | 条件函数：`"天气" in state["message"]` → `"weather"`，否则 `"normal"` |
+| `weather` | 在 message 后追加 `" → 查询天气"` |
+| `normal` | 在 message 后追加 `" → 普通处理"` |
+
+运行：
+
+```powershell
+.\venv\Scripts\python.exe .\graph.py
+# {'message': '北京天气怎么样 → 查询天气'}
+```
+
+注意 `route` 用的是**子串包含**判断，所以 `"天气x"`、`"x天气x"` 都会走
+`weather` 分支；这是刻意的简化，不是 bug。
+
+---
+
+## 9. 记忆分类约定
 
 | category | 含义 | 示例 key |
 |----------|------|----------|
@@ -213,9 +243,9 @@ def apply_context_manager(request, handler):
 
 ---
 
-## 9. 运行方式
+## 10. 运行方式
 
-### 9.1 推荐：用项目 venv
+### 10.1 推荐：用项目 venv
 
 ```powershell
 # 在项目目录
@@ -227,7 +257,7 @@ def apply_context_manager(request, handler):
 `venv/` 已装齐全部依赖（含 `python-dotenv`），PyCharm 的解释器也指向它，
 所以 IDE 里直接点运行即可。
 
-### 9.2 首次在新机器上准备环境
+### 10.2 首次在新机器上准备环境
 
 ```powershell
 python -m venv venv
@@ -248,7 +278,7 @@ python -m venv venv
 
 ---
 
-## 10. 调试时注意
+## 11. 调试时注意
 
 - 打印 `result["messages"]` 可能很长：那是 **Checkpoint 全量**，正常。
 - 模型实际看到的是 `prepare` 之后的裁剪视图，默认不会完整打在控制台。
@@ -256,7 +286,7 @@ python -m venv venv
   1. 同 `user_id` 先存 `tech_stack`，新 session 直接问技术栈（应能靠注入回答）
   2. 分别存 Spring / Redis 知识，只问 Spring 时召回应偏向 Spring
 
-### 10.1 已知问题：纯中文短词召回失效（待修）
+### 11.1 已知问题：纯中文短词召回失效（待修）
 
 `recall` 判定 `project`/`knowledge` 是否命中时，要求 overlap token **长度 ≥ 3**：
 
@@ -280,17 +310,23 @@ if key_hit or any(len(t) >= 3 for t in overlap):
 
 ---
 
-## 11. 学习演进路径（本仓库已覆盖）
+## 12. 学习演进路径（本仓库已覆盖）
 
 1. LLM API 单轮调用  
-2. 手写 tool loop → `create_agent`  
-3. Checkpointer 会话记忆  
-4. 长期记忆：分类 → 按类查询 → 版本管理  
-5. 会话隔离（`setup` + `user_id:session_id`）  
-6. Context Manager：记什么 / 看什么 / 何时调工具  
+2. LangGraph 条件分支（`graph.py`：节点 + 条件边，不含模型）  
+3. 手写 tool loop → `create_agent`  
+4. Checkpointer 会话记忆  
+5. 长期记忆：分类 → 按类查询 → 版本管理  
+6. 会话隔离（`setup` + `user_id:session_id`）  
+7. Context Manager：记什么 / 看什么 / 何时调工具  
+
+### 待办
+
+- **修 `recall` 的纯中文短词召回**（详见 11.1），当前仅记录未修。
+- 可选：接入 `sqlite-vec`（venv 已装）做向量召回，替代关键词匹配。
 
 ---
 
-## 12. 一句话总览
+## 13. 一句话总览
 
 > **Agent 负责想和调工具；Checkpoint 记住「这场聊天说了啥」；MemoryStore 记住「这个人长期是谁」；Context Manager 决定「这一次模型该看哪一段聊天和哪几条记忆」。**
