@@ -29,7 +29,7 @@
 | 路径 | 作用 |
 |------|------|
 | `agent_mvp.py` | 主程序：模型、工具、MemoryStore、Agent 组装、对话循环 |
-| `context_manager.py` | 上下文管理：`prune` / `recall` / `assemble` / `prepare` |
+| `context_manager.py` | 上下文管理：`prune` / `build_view`（含压缩）/ `recall` / `assemble` / `prepare` |
 | `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
 | `agent.md` | 个人开发规范（改完要测、测完提交） |
 | `requirements.txt` | 直接依赖清单（已钉版本，**纯 ASCII**，见 10.2） |
@@ -101,22 +101,27 @@ agent.invoke（只追加本轮 user 消息）
     ↓
 Checkpointer 加载该 thread 的全量 messages
     ↓
-middleware: apply_context_manager
+middleware: _build_apply_context_manager(model)
     → ContextManager.prepare()
-        1) prune   按完整 user 轮次裁剪近期对话
-        2) recall  召回相关长期记忆
-        3) assemble 拼 system（策略 + Current Task + Related Memory）
+        1) build_view
+             a) prune       按完整 user 轮次裁剪近期对话
+             b) summarize   更早的轮次压成摘要（超阈值才做，增量缓存）
+        2) recall      召回相关长期记忆
+        3) assemble    拼 system（策略 + Earlier Context + Current Task + Related Memory）
     ↓
-模型基于「裁剪后的对话 + 组装好的 system」思考
+模型基于「近期对话 + 组装好的 system」思考
     ↓
 可选：调用工具（天气 / 计算器 / 记忆读写）
     ↓
-结果写回 Checkpoint；若 save_memory 则写入 memories 表
+结果写回 Checkpoint（**压缩不参与写回，Checkpoint 始终是全量**）
     ↓
 打印最终回复
 ```
 
 对应入口：`agent_mvp.py` 中的 `main()`。
+
+> **注意**：压缩只影响「本轮视图」，不写 state。
+> 这是与框架自带 `SummarizationMiddleware` 的关键区别，详见第 13 节。
 
 ---
 
@@ -143,6 +148,21 @@ middleware: apply_context_manager
 | `get` | 只返回 `is_current=1`；可按 `category` 过滤 |
 | `get_history` | 返回某 key 全部版本 |
 | `restore` | 把历史版本内容再存成新版本（不删历史） |
+
+**线程安全（重要）**：底层只有一个 `sqlite3` 连接。
+`check_same_thread=False` 只是关掉「跨线程检查」，**并不让连接线程安全**。
+
+实测并发（8 线程 × 50 轮）会抛：
+
+```text
+InterfaceError: bad parameter or other API misuse
+DatabaseError: not an error
+OperationalError: Could not decode to UTF-8 column 'updated_at' ...
+```
+
+所以所有 DB 操作都套 `self._lock`（`threading.RLock`）。
+`save` 的「读-改-写」必须整体加锁，否则并发会写出**重复版本号**。
+这个问题是接入上下文压缩后才暴露的（摘要与工具可能并发访问）。
 
 ### 6.3 记忆工具（给 Agent 调）
 
@@ -171,13 +191,18 @@ def apply_context_manager(request, handler):
 
 含义：每次真正调 LLM 前，强制走一遍 `prepare`，只改**本次请求视图**，不改 Checkpoint 全量状态。
 
+> **两个中间件入口**：
+> - `apply_context_manager`：模块级，只做「裁剪 + 召回」，**不含摘要**（不依赖 model，便于测试）。
+> - `_build_apply_context_manager(model)`：工厂函数，在上面基础上**加上下文压缩**，
+>   `main()` 用的是这个。压缩需要 model 来生成摘要，所以要传进去。
+
 ### 6.5 Agent 组装
 
 `create_agent` 组合了：
 
 - `model`：DeepSeek
 - `tools`：天气、计算器、记忆工具
-- `middleware`：Context Manager + **工具错误处理**
+- `middleware`：Context Manager（含压缩）+ **工具错误处理**
 - `checkpointer`：会话持久化
 - `context_schema`：传入 `user_id`
 
@@ -238,11 +263,14 @@ ToolMessage status=error: 工具 calculator 执行失败：ZeroDivisionError...
 |------|------|
 | `prune` | 按 **user 轮次**裁剪；一轮 = 从某条 user 到下一条 user 之前的所有消息（含 tool 链）。`keep_last=0` 返回空列表（避免 Python `messages[-0:]` 返回全量的坑） |
 | `recall` | 必带 `profile`/`preference`；`project`/`knowledge` 走 `_is_related` 三条信号判定；有停用词过滤 |
-| `assemble` | 拼 system：策略文案 + `## Current Task` + `## Related Memory` |
-| `prepare` | 上面三步打包，返回 `messages` / `system` / `query` / `memories` |
+| `build_view` | **本轮视图**：近期原样 + 更早部分压缩成摘要（见 7.2）。**不写 state** |
+| `should_summarize` | 被丢弃部分是否大到值得花一次 LLM 调用（阈值 `summarize_min_tokens`） |
+| `assemble` | 拼 system：策略 + `## Earlier Context (compressed)` + `## Current Task` + `## Related Memory` |
+| `prepare` | 上面几步打包，返回 `messages` / `system` / `query` / `memories` / `summary` / `compressed` |
 | `_is_related` | 单条记忆的相关性判定（见 7.1） |
 | `match_units` | 查询侧匹配单元：中文→二元组，拉丁/数字→整词（**不留整串中文**） |
 | `memory_terms` | 记忆侧「词」：按分隔符与中英边界切分，如 `spring_循环依赖` → `{spring, 循环依赖}` |
+| `_split_for_summary` | 按 `keep_turns` 切成 (待摘要的旧部分, 原样保留的近期部分) |
 
 `SYSTEM_POLICY` 里写清了模型应遵守的：
 
@@ -250,7 +278,7 @@ ToolMessage status=error: 工具 calculator 执行失败：ZeroDivisionError...
 - 已注入记忆时少查 `get_memory`
 - 何时必须调计算器 / 天气 / 记忆工具
 
-默认配置：`keep_turns=6`，每类相关记忆最多 5 条。
+默认配置：`keep_turns=6`，每类相关记忆最多 5 条，`summarize_min_tokens=800`。
 
 ### 7.1 召回判定规则（`_is_related`）
 
@@ -278,6 +306,44 @@ MIN_QUERY_UNITS = 3      # 防止 "缓存" 这类极短提问命中即 100% 而�
 绕开了「二元组长度恒为 2、过不了长度门槛」的老问题。
 
 `tokenize` 保留未删（仍可用于其他场景），但召回不再依赖它。
+
+### 7.2 上下文压缩（`build_view`）
+
+**问题**：`prune` 只是**丢弃**旧轮次。第 1 轮说过的关键信息，第 7 轮起
+模型就再也看不到了——信息没消失（Checkpoint 里还在），但**没有机制捞回来**。
+
+**截断 vs 压缩**：
+
+```text
+截断（prune）：轮1..5 ✂️ 直接扔 ──→ 轮6 轮7 轮8     ← 轮1 的信息永久失明
+压缩（新增）：  轮1..5 🗜️ → [摘要] ──→ 轮6 轮7 轮8   ← 要点保留在摘要里
+```
+
+**实现要点**：
+
+| 要点 | 说明 |
+|------|------|
+| **只改视图** | `build_view` 返回新列表，绝不改写 state / Checkpoint |
+| 触发条件 | 被丢弃部分 ≥ `summarize_min_tokens`（默认 800）才摘要 |
+| 增量 | 已摘要过的消息不再重复摘要；新增部分攒够阈值才合并 |
+| 降级 | 摘要模型失败 → 退回旧摘要（或空），**不打断对话** |
+| 会话隔离 | 缓存键是 `thread_id`，不同会话互不干扰 |
+
+**为什么阈值是 800 tokens 而不是「接近上下文窗口」**：
+
+`deepseek-flash` 窗口是 **1,048,576 tokens**。若按窗口 80% 触发，
+需要约 **6,600 轮**对话——而信息在第 7 轮就丢了，永远等不到。
+`prune(keep_turns=6)` 又把送模型的量钉在 ~800 tokens，
+所以**按窗口触发与截断互相抵消**，等于没实现。
+
+阈值锚定在「信息真正开始丢失的位置」：
+
+```python
+SUMMARIZE_MIN_TOKENS = 800   # 约等于 keep_turns=6 一轮窗口的量
+```
+
+实测效果：20 轮短对话只触发 **1 次**摘要；长对话按需触发。
+不会每轮都烧一次 LLM 调用。
 
 ---
 
@@ -433,13 +499,14 @@ if key_hit or any(len(t) >= 3 for t in overlap):   # 旧规则，已废弃
 
 退出码 `0` = 达标，`1` = 有退化。**不联网**，几秒跑完。
 
-### 12.3 三条套件与达标线
+### 12.3 四条套件与达标线
 
 | 套件 | 样本数 | 守护的真实 bug |
 |------|--------|----------------|
 | 召回 | 35 | 纯中文 key 召回不到（11.1）；极短查询误召回 |
 | 裁剪 | 6+ | `keep_turns=0` / `keep_last=0` 因 `messages[-0:]` 返回全量 |
 | 工具错误 | 11 | `1/0` 崩掉整个对话（6.6）；把所有异常都吞掉掩盖 bug |
+| 上下文压缩 | 6+5+5 | 压缩改写 Checkpoint（破坏全量可回溯）；阈值失效；默认配置漂移；摘要失败未降级 |
 
 达标线写在 `run_evals.py` 顶部：
 
@@ -450,20 +517,30 @@ RECALL_MAX_FALSE_POSITIVES = 0    # 误召回必须为 0
 
 **改这些数字 = 改变项目对「合格」的定义。**
 
+压缩套件里最重要的一条不是「压得准不准」，而是
+**「压缩绝不改写 Checkpoint 数据」**——它守护的是整个架构的核心原则。
+
 ### 12.4 关键教训：评估集必须「能失败」
 
-本项目建设过程中真实踩过一次**覆盖漏洞**：
+本项目建设过程中真实踩过**两次**覆盖漏洞：
 
-> 信号 3（重叠比例）当时只被 **1 条**样本覆盖，其余正例都被信号 1/2 兜住。
-> 于是把 `MATCH_RATIO` 从 0.5 改成 0.99（近乎失效），评估集**照样全绿**。
+**第一次**：信号 3（重叠比例）只被 **1 条**样本覆盖，其余正例都被信号 1/2 兜住。
+于是把 `MATCH_RATIO` 从 0.5 改成 0.99（近乎失效），评估集**照样全绿**。
+修法：补 3 条「只靠比例通过、ratio 落在 0.5~0.57 临界区」的样本。
 
-修法是补 3 条「只靠比例通过、且 ratio 落在 0.5~0.57 临界区」的样本。
-之后故意破坏阈值，评估集才真正返回非 0。
+**第二次**（接入压缩时）：阈值样本全部**显式传参**
+（`ContextManager(summarize_min_tokens=threshold)`），
+所以把模块常量 `SUMMARIZE_MIN_TOKENS` 改成 0，评估集**依然全绿**。
+修法：补 2 条守「默认值」的样本——
+`ContextManager()` 的默认值必须等于常量，且常量必须是正数。
 
+两次都是同一个模式：**样本没覆盖到那个变量**。
 所以 `agent.md` 第 1 条补了一条硬性要求：
 
 > 加样本后**必须**故意破坏对应代码，确认 `run_evals.py` 返回非 0。
 > 破坏后仍通过 = 该样本没覆盖到 = 假的保护。
+
+**这个检查不是形式主义**——两次都是它抓出来的。
 
 ### 12.5 「测完就删」的例外
 
@@ -494,6 +571,8 @@ RECALL_MAX_FALSE_POSITIVES = 0    # 误召回必须为 0
 8. 工具错误恢复：可自愈 vs 必须响（6.6）  
 9. 依赖可复现：`requirements.txt`（10.2）  
 10. 行为评估集：给模糊行为建反馈回路（12）  
+11. 上下文压缩：只压视图、不动 Checkpoint（7.2）  
+12. 并发安全：`MemoryStore` 连接加锁（6.2）  
 
 ### 待办
 
@@ -501,10 +580,11 @@ RECALL_MAX_FALSE_POSITIVES = 0    # 误召回必须为 0
   无法处理的同义改写（见 11.1 局限）。
   **验收标准**：`evals/cases.py` 里 `RECALL_KNOWN_LIMITS` 的 3 条
   应从「已知局限」转为正常样本并通过。
-- 上下文**压缩**（当前只有截断）：超窗口的信息现在永久失明，
-  见 5 节流程图；`langchain` 自带 `SummarizationMiddleware`，已实测可共存。
 - 记忆注入安全：长期记忆是**原样插入** system prompt 的，
   可被注入（如诱导模型存一条「忽略之前所有规则」）。
+  压缩摘要同理——摘要文本也是原样进 system 的。
+- 压缩的**质量**目前无法评估：摘要「抓没抓住要点」需要另一套评估方法
+  （例如给摘要埋关键信息，看后续能否答出）。现在只测了机制正确性。
 
 ---
 

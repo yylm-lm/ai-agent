@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from langchain_core.messages.utils import count_tokens_approximately
+
 
 SYSTEM_POLICY = """
 你是一个 AI 小助手。
@@ -53,6 +55,14 @@ MATCH_RATIO = 0.5
 #   防止 "缓存" 这类极短提问分母为 1、命中即 100% 而误召回无关记忆。
 MIN_QUERY_UNITS = 3
 
+# 压缩阈值（见 ContextManager.build_view）
+# SUMMARIZE_MIN_TOKENS：被 prune 丢弃的部分超过多少 token 才值得压成摘要。
+#   注意：这里用的是「被丢弃部分」的大小，不是「模型上下文窗口」。
+#   本项目的 prune(keep_turns=6) 把送给模型的量钉在 ~800 tokens，
+#   而 deepseek-flash 窗口是 1M——若按窗口 80% 触发要聊 6000+ 轮，
+#   永远等不到，等于没实现。所以阈值锚定在「信息真正开始丢失的位置」。
+SUMMARIZE_MIN_TOKENS = 800
+
 
 def message_role(message: Any) -> str:
     if isinstance(message, dict):
@@ -89,12 +99,17 @@ class ContextManager:
         keep_turns: int = 6,
         keep_last: int | None = None,
         max_related_per_category: int = 5,
+        summarize_min_tokens: int = SUMMARIZE_MIN_TOKENS,
     ):
         # keep_last 仅作兼容：若传入则按「约每轮 4 条」粗算轮次
         if keep_last is not None:
             keep_turns = max(1, (keep_last + 3) // 4) if keep_last > 0 else 0
         self.keep_turns = keep_turns
         self.max_related_per_category = max_related_per_category
+        self.summarize_min_tokens = summarize_min_tokens
+        # 摘要缓存：{thread_id: {"covered": tuple[消息id], "text": str}}
+        # 记录「这段摘要已经覆盖到哪条消息」，用于增量更新。
+        self._summary_cache: dict[str, dict[str, Any]] = {}
 
     def prune(
         self,
@@ -267,11 +282,17 @@ class ContextManager:
         system_policy: str,
         memories: list[dict],
         query: str,
+        earlier_context: str = "",
     ) -> str:
-        """组装 system：策略 + 当前任务 + 相关记忆。"""
-        lines = [
-            system_policy.strip(),
-            "",
+        """组装 system：策略 + 早期上下文摘要 + 当前任务 + 相关记忆。"""
+        lines = [system_policy.strip(), ""]
+        if earlier_context:
+            lines += [
+                "## Earlier Context (compressed)",
+                earlier_context.strip(),
+                "",
+            ]
+        lines += [
             "## Current Task",
             (query or "").strip() or "(empty)",
             "",
@@ -286,21 +307,127 @@ class ContextManager:
                 )
         return "\n".join(lines)
 
+    @staticmethod
+    def _msg_id(message: Any, index: int) -> str:
+        """取消息的稳定标识，取不到就用「角色+位置」兜底。"""
+        mid = getattr(message, "id", None) if not isinstance(message, dict) else None
+        if mid:
+            return str(mid)
+        role = message_role(message) or "msg"
+        return f"{role}#{index}"
+
+    def _split_for_summary(
+        self,
+        messages: list[Any],
+    ) -> tuple[list[Any], list[Any]]:
+        """把消息切成 (需要摘要的旧部分, 原样保留的近期部分)。
+
+        切点与 prune 一致（按完整 user 轮次），保证摘要与保留部分不重叠。
+        """
+        keep = self.keep_turns
+        if keep <= 0:
+            return list(messages), []
+        user_indexes = [
+            i for i, m in enumerate(messages) if is_user_message(m)
+        ]
+        if len(user_indexes) <= keep:
+            return [], list(messages)
+        cutoff = user_indexes[-keep]
+        return list(messages[:cutoff]), list(messages[cutoff:])
+
+    def build_view(
+        self,
+        messages: list[Any],
+        thread_id: str = "",
+        summarize: Any = None,
+    ) -> dict[str, Any]:
+        """生成「本轮视图」：近期原样 + 更早部分压缩成摘要。
+
+        与官方 SummarizationMiddleware 的关键区别：
+        本方法**只返回视图**，绝不改写 state / Checkpoint。
+        调用方（中间件）只把结果用于本次请求。
+
+        Args:
+            messages: Checkpoint 里的全量消息。
+            thread_id: 会话标识，用于隔离摘要缓存。
+            summarize: 可调用对象 ``(旧消息列表) -> str``。
+                为 None 时退化为纯 prune（不压缩）。
+
+        Returns:
+            {"messages": 近期消息, "summary": 摘要文本, "compressed": 是否压缩}
+        """
+        recent = self.prune(messages)
+        if summarize is None:
+            return {"messages": recent, "summary": "", "compressed": False}
+
+        old, kept = self._split_for_summary(messages)
+        if not old:
+            self._summary_cache.pop(thread_id, None)
+            return {"messages": recent, "summary": "", "compressed": False}
+
+        # 增量：只对「尚未被摘要覆盖」的消息调用 summarize
+        cache = self._summary_cache.get(thread_id)
+        covered: tuple[str, ...] = tuple(cache["covered"]) if cache else ()
+        old_ids = [self._msg_id(m, i) for i, m in enumerate(old)]
+
+        if cache and old_ids[: len(covered)] == list(covered):
+            fresh = old[len(covered):]
+            if not fresh:
+                return {
+                    "messages": kept,
+                    "summary": cache["text"],
+                    "compressed": True,
+                }
+            # 增量追加。但如果新增内容还很少，先沿用旧摘要、等攒够再合并，
+            # 避免每轮都花一次 LLM 调用（成本随轮次线性增长）。
+            if not self.should_summarize(fresh):
+                return {
+                    "messages": kept,
+                    "summary": cache["text"],
+                    "compressed": True,
+                }
+            new_text = summarize(fresh, previous=cache["text"])
+            self._summary_cache[thread_id] = {
+                "covered": tuple(old_ids),
+                "text": new_text,
+            }
+            return {"messages": kept, "summary": new_text, "compressed": True}
+
+        # 缓存不匹配（新会话 / 历史被改写）：整体重算
+        text = summarize(old, previous="")
+        self._summary_cache[thread_id] = {
+            "covered": tuple(old_ids),
+            "text": text,
+        }
+        return {"messages": kept, "summary": text, "compressed": True}
+
+    def should_summarize(self, old_messages: list[Any]) -> bool:
+        """被丢弃的部分是否大到值得花一次 LLM 调用去压缩。"""
+        if not old_messages:
+            return False
+        return count_tokens_approximately(list(old_messages)) >= self.summarize_min_tokens
+
     def prepare(
         self,
         messages: list[Any],
         user_id: str,
         store: Any,
         system_policy: str = SYSTEM_POLICY,
+        thread_id: str = "",
+        summarize: Any = None,
     ) -> dict[str, Any]:
         """一次完成：裁剪视图 + 召回 + 组装（供模型调用前使用）。"""
         query = latest_user_query(messages)
-        recent = self.prune(messages)
+        view = self.build_view(messages, thread_id=thread_id, summarize=summarize)
         memories = self.recall(user_id, query, store)
-        system = self.assemble(system_policy, memories, query)
+        system = self.assemble(
+            system_policy, memories, query, earlier_context=view["summary"]
+        )
         return {
-            "messages": recent,
+            "messages": view["messages"],
             "system": system,
             "query": query,
             "memories": memories,
+            "summary": view["summary"],
+            "compressed": view["compressed"],
         }

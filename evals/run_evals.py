@@ -25,6 +25,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 from cases import (  # noqa: E402
+    COMPRESSION_CASES,
+    COMPRESSION_THRESHOLD_CASES,
     PRUNE_CASES,
     PRUNE_EMPTY_CASES,
     PRUNE_KEEP_LAST_EMPTY,
@@ -234,6 +236,126 @@ def eval_tool_errors(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 套件 4：上下文压缩
+# ---------------------------------------------------------------------------
+def eval_compression(r: Results) -> None:
+    print("\n[4/4] 上下文压缩")
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    from context_manager import ContextManager
+
+    # --- 触发时机（按轮次）---
+    bad = 0
+    for turns, keep, expect_compressed, note in COMPRESSION_CASES:
+        cm = ContextManager(keep_turns=keep, summarize_min_tokens=0)
+        msgs = []
+        for i in range(turns):
+            msgs.append(HumanMessage(f"问题{i}"))
+            msgs.append(AIMessage(f"回答{i}"))
+        view = cm.build_view(msgs, thread_id=f"t-{turns}-{keep}",
+                             summarize=lambda m, previous="": "摘要")
+        if view["compressed"] != expect_compressed:
+            bad += 1
+            want = "压缩" if expect_compressed else "不压缩"
+            got = "压缩" if view["compressed"] else "不压缩"
+            r.fail(f"{note}: 期望{want}，实际{got}")
+    r.suite("压缩触发时机", bad == 0, f"{len(COMPRESSION_CASES)} 条样本")
+
+    # --- 阈值语义 ---
+    # 注意：count_tokens_approximately 对中文约 4 字/token，
+    # 不能按「字符数 = tokens*2」构造样本（曾因此写出假失败）。
+    # 这里直接按实测 token 数反推字符数。
+    def _text_with_tokens(n_tokens: int) -> str:
+        if n_tokens <= 0:
+            return ""
+        lo, hi = 1, max(2, n_tokens * 8)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if count_tokens_approximately([HumanMessage("填" * mid)]) < n_tokens:
+                lo = mid + 1
+            else:
+                hi = mid
+        return "填" * lo
+
+    bad = 0
+    for tokens, threshold, expect, note in COMPRESSION_THRESHOLD_CASES:
+        cm = ContextManager(keep_turns=6, summarize_min_tokens=threshold)
+        text = _text_with_tokens(tokens)
+        old = [HumanMessage(text)] if text else []
+        got = cm.should_summarize(old)
+        if got != expect:
+            bad += 1
+            actual = count_tokens_approximately(old) if old else 0
+            r.fail(f"{note}: 期望 should_summarize={expect}，实际={got}"
+                   f"（实际 {actual} tokens）")
+    r.suite("压缩阈值语义", bad == 0, f"{len(COMPRESSION_THRESHOLD_CASES)} 条样本")
+
+    # --- 默认配置必须与模块常量一致 ---
+    # 上面的阈值样本都是**显式传参**，改模块常量不会影响它们；
+    # 这条专门守住「默认值」——否则把 SUMMARIZE_MIN_TOKENS 改成 0 也能全绿。
+    from context_manager import SUMMARIZE_MIN_TOKENS
+
+    default_cm = ContextManager()
+    ok_default = (
+        default_cm.summarize_min_tokens == SUMMARIZE_MIN_TOKENS
+        and default_cm.keep_turns == 6
+    )
+    if not ok_default:
+        r.fail(
+            f"默认配置与常量不一致：summarize_min_tokens="
+            f"{default_cm.summarize_min_tokens} vs 常量 {SUMMARIZE_MIN_TOKENS}，"
+            f"keep_turns={default_cm.keep_turns} vs 6"
+        )
+    r.suite("默认配置与常量一致", ok_default,
+            f"keep_turns=6, summarize_min_tokens={SUMMARIZE_MIN_TOKENS}")
+
+    # --- 常量必须是个合理正数（0 会让每轮都摘要）---
+    ok_positive = SUMMARIZE_MIN_TOKENS > 0
+    if not ok_positive:
+        r.fail(f"SUMMARIZE_MIN_TOKENS={SUMMARIZE_MIN_TOKENS}，为 0 会导致每轮都摘要")
+    r.suite("压缩阈值是正数", ok_positive, str(SUMMARIZE_MIN_TOKENS))
+
+    # --- 核心约束：压缩绝不改写 Checkpoint ---
+    cm = ContextManager(keep_turns=2, summarize_min_tokens=0)
+    msgs = []
+    for i in range(10):
+        msgs.append(HumanMessage(f"问题{i}"))
+        msgs.append(AIMessage(f"回答{i}"))
+    before = list(msgs)
+    view = cm.build_view(msgs, thread_id="ck", summarize=lambda m, previous="": "摘要")
+    if msgs != before:
+        r.fail("build_view 修改了传入的消息列表（不应改写 Checkpoint 数据）")
+    if view["messages"] is msgs:
+        r.fail("build_view 返回的是原列表本身（调用方可能误改全量历史）")
+    r.suite("压缩不改写 Checkpoint 数据", msgs == before and view["messages"] is not msgs)
+
+    # --- 摘要失败要降级，不能让对话崩 ---
+    from agent_mvp import make_summarizer
+
+    class _Boom:
+        def invoke(self, *a, **k):
+            raise RuntimeError("summary model down")
+
+    s = make_summarizer(_Boom())
+    if s([HumanMessage("hi")], previous="旧摘要") != "旧摘要":
+        r.fail("摘要失败时未退回旧摘要")
+    r.suite("摘要失败降级为不压缩", s([HumanMessage("hi")], previous="旧摘要") == "旧摘要")
+
+    # --- 增量：短对话不该反复压 ---
+    cm2 = ContextManager(keep_turns=6, summarize_min_tokens=800)
+    calls = []
+    hh = []
+    for i in range(20):
+        hh.append(HumanMessage(f"第{i}轮"))
+        hh.append(AIMessage(f"回答{i}"))
+        cm2.build_view(hh, thread_id="inc",
+                       summarize=lambda m, previous="": (calls.append(1), "摘要")[1])
+    r.suite("增量摘要不重复烧钱", len(calls) <= 2, f"20 轮触发 {len(calls)} 次")
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
@@ -243,6 +365,7 @@ def main() -> int:
     eval_recall(r)
     eval_prune(r)
     eval_tool_errors(r)
+    eval_compression(r)
 
     print()
     print("=" * 68)

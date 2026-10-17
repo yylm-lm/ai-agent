@@ -8,13 +8,14 @@ from langchain.agents.middleware import (
 from langchain_core.messages import SystemMessage
 import sqlite3
 import os
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 from langgraph.prebuilt import ToolRuntime
 
-from context_manager import ContextManager
+from context_manager import ContextManager, message_content, message_role
 
 load_dotenv()
 
@@ -55,20 +56,33 @@ def calculator(a: int, b: int, op: str) -> str:
 
 
 class MemoryStore:
+    """长期记忆存储（SQLite）。
+
+    **线程安全说明**：底层只有一个 sqlite3 连接，而 `check_same_thread=False`
+    只是关掉了「跨线程检查」，并不让连接本身线程安全。Agent 运行时可能
+    并发调用工具（如摘要与工具同时进行），实测会抛
+    `InterfaceError: bad parameter or other API misuse`，
+    甚至读到乱码字段（`Could not decode to UTF-8`）。
+
+    所以所有 DB 操作都走 `self._lock`。读操作也加锁——SQLite 连接不是
+    为并发读设计的，混用会互相踩状态。
+    """
 
     def __init__(self, db_path="agent.db"):
         self.conn = sqlite3.connect(
             db_path,
             check_same_thread=False,
         )
+        self._lock = threading.RLock()
         self._ensure_schema()
         self.conn.commit()
 
     def _table_columns(self, table: str) -> set[str]:
-        return {
-            row[1]
-            for row in self.conn.execute(f"PRAGMA table_info({table})")
-        }
+        with self._lock:
+            return {
+                row[1]
+                for row in self.conn.execute(f"PRAGMA table_info({table})")
+            }
 
     def _ensure_schema(self):
         tables = {
@@ -163,14 +177,15 @@ class MemoryStore:
         return datetime.now(timezone.utc).isoformat()
 
     def _get_current_row(self, user_id: str, key: str):
-        return self.conn.execute(
-            """
-            SELECT memory_value, category, version
-            FROM memories
-            WHERE user_id = ? AND memory_key = ? AND is_current = 1
-            """,
-            (user_id, key),
-        ).fetchone()
+        with self._lock:
+            return self.conn.execute(
+                """
+                SELECT memory_value, category, version
+                FROM memories
+                WHERE user_id = ? AND memory_key = ? AND is_current = 1
+                """,
+                (user_id, key),
+            ).fetchone()
 
     def save(
         self,
@@ -185,7 +200,18 @@ class MemoryStore:
                 f"无效 category: {category}，"
                 f"可选值: {', '.join(MEMORY_CATEGORIES)}"
             )
+        # 读-改-写必须是一个原子操作，否则并发下会写出重复版本号
+        with self._lock:
+            return self._save_locked(user_id, key, value, category, change_reason)
 
+    def _save_locked(
+        self,
+        user_id: str,
+        key: str,
+        value: str,
+        category: str,
+        change_reason: str,
+    ):
         current = self._get_current_row(user_id, key)
         if current is not None:
             cur_value, cur_category, cur_version = current
@@ -249,28 +275,29 @@ class MemoryStore:
                 f"可选值: {', '.join(MEMORY_CATEGORIES)}"
             )
 
-        if category is None:
-            rows = self.conn.execute(
-                """
-                SELECT memory_key, memory_value, category, version,
-                       updated_at, change_reason
-                FROM memories
-                WHERE user_id = ? AND is_current = 1
-                ORDER BY updated_at DESC
-                """,
-                (user_id,),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """
-                SELECT memory_key, memory_value, category, version,
-                       updated_at, change_reason
-                FROM memories
-                WHERE user_id = ? AND is_current = 1 AND category = ?
-                ORDER BY updated_at DESC
-                """,
-                (user_id, category),
-            ).fetchall()
+        with self._lock:
+            if category is None:
+                rows = self.conn.execute(
+                    """
+                    SELECT memory_key, memory_value, category, version,
+                           updated_at, change_reason
+                    FROM memories
+                    WHERE user_id = ? AND is_current = 1
+                    ORDER BY updated_at DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """
+                    SELECT memory_key, memory_value, category, version,
+                           updated_at, change_reason
+                    FROM memories
+                    WHERE user_id = ? AND is_current = 1 AND category = ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (user_id, category),
+                ).fetchall()
 
         return [
             {
@@ -286,16 +313,17 @@ class MemoryStore:
         ]
 
     def get_history(self, user_id: str, key: str):
-        rows = self.conn.execute(
-            """
-            SELECT memory_key, memory_value, category, version,
-                   is_current, created_at, updated_at, change_reason
-            FROM memories
-            WHERE user_id = ? AND memory_key = ?
-            ORDER BY version ASC
-            """,
-            (user_id, key),
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT memory_key, memory_value, category, version,
+                       is_current, created_at, updated_at, change_reason
+                FROM memories
+                WHERE user_id = ? AND memory_key = ?
+                ORDER BY version ASC
+                """,
+                (user_id, key),
+            ).fetchall()
 
         return [
             {
@@ -327,14 +355,15 @@ class MemoryStore:
         version: int,
         change_reason: str = "restore",
     ):
-        row = self.conn.execute(
-            """
-            SELECT memory_value, category
-            FROM memories
-            WHERE user_id = ? AND memory_key = ? AND version = ?
-            """,
-            (user_id, key, version),
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT memory_value, category
+                FROM memories
+                WHERE user_id = ? AND memory_key = ? AND version = ?
+                """,
+                (user_id, key, version),
+            ).fetchone()
         if row is None:
             raise ValueError(f"未找到记忆 {key} 的版本 {version}")
 
@@ -349,20 +378,132 @@ class MemoryStore:
         )
 
     def close(self):
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
 
 memory_store = MemoryStore()
 
 
+# 摘要提示词：默认的框架提示词是英文的，中文对话容易得到英文摘要，所以自定义。
+# 要点：只保留「后续对话仍需要」的事实，不要复述寒暄。
+SUMMARY_PROMPT = """你在为一个中文对话做**上下文压缩**。
+
+把下面的对话内容压成一段简洁的中文摘要，供后续对话参考。
+
+要求：
+1. 只保留后续仍可能用到的事实：用户身份/偏好、已确认的结论、待办、关键数字与路径。
+2. 丢弃寒暄、重复确认、已被推翻的方案。
+3. 用陈述句罗列，不要写「用户说」之类的转述框架。
+4. 如果已有旧摘要，把它和新内容**合并**，不要重复罗列相同事实。
+5. 直接输出摘要正文，不要任何前后缀。
+
+{previous_block}
+<new_messages>
+{messages}
+</new_messages>"""
+
+
+def make_summarizer(model):
+    """构造摘要函数：``(messages, previous="") -> str``。
+
+    只在真的需要时才调用模型（由 ContextManager.should_summarize 控制）。
+    失败时退回「不压缩」而不是让整个对话崩掉——摘要只是优化，不是必需。
+    """
+
+    def summarize(messages, previous: str = "") -> str:
+        transcript = []
+        for m in messages:
+            role = message_role(m) if not isinstance(m, dict) else m.get("role", "")
+            label = {
+                "human": "用户", "user": "用户",
+                "ai": "助手", "assistant": "助手",
+                "tool": "工具", "system": "系统",
+            }.get(str(role), str(role) or "消息")
+            text = message_content(m) if not isinstance(m, dict) else str(m.get("content", ""))
+            if not text.strip():
+                continue
+            transcript.append(f"{label}: {text}")
+
+        if not transcript:
+            return previous or ""
+
+        previous_block = (
+            f"<existing_summary>\n{previous}\n</existing_summary>\n"
+            if previous else ""
+        )
+        prompt = SUMMARY_PROMPT.format(
+            previous_block=previous_block,
+            messages="\n".join(transcript),
+        )
+        try:
+            resp = model.invoke(prompt)
+            text = str(getattr(resp, "content", "") or "").strip()
+            return text or previous or ""
+        except Exception:
+            # 摘要失败不应打断对话：退回旧摘要（可能为空）
+            return previous or ""
+
+    return summarize
+
+
+def _thread_id_of(request) -> str:
+    """从运行时取会话标识（摘要缓存按会话隔离）。"""
+    info = getattr(request.runtime, "execution_info", None)
+    tid = getattr(info, "thread_id", None) if info else None
+    if tid:
+        return str(tid)
+    ctx = getattr(request.runtime, "context", None)
+    return str(getattr(ctx, "user_id", "") or "")
+
+
+def _build_apply_context_manager(model):
+    """生成挂到 create_agent 上的中间件（需要 model 来生成摘要）。"""
+
+    summarize = make_summarizer(model)
+
+    @wrap_model_call
+    def apply_context_manager(request, handler):
+        """裁剪视图 + 压缩旧轮次 + 召回 + 组装 system（**不改 Checkpoint**）。"""
+        source_messages = request.state.get("messages") or request.messages
+        thread_id = _thread_id_of(request)
+
+        # 只有被丢弃的部分足够大时才摘要（否则白花一次 LLM 调用）
+        cm = context_manager
+        old, _kept = cm._split_for_summary(source_messages)
+        use_summarize = summarize if cm.should_summarize(old) else None
+
+        prepared = cm.prepare(
+            source_messages,
+            request.runtime.context.user_id,
+            memory_store,
+            thread_id=thread_id,
+            summarize=use_summarize,
+        )
+        return handler(
+            request.override(
+                messages=prepared["messages"],
+                system_message=SystemMessage(content=prepared["system"]),
+            )
+        )
+
+    return apply_context_manager
+
+
 @wrap_model_call
 def apply_context_manager(request, handler):
-    """ContextManager.prepare：裁剪视图 + 召回 + 组装 system（不改 Checkpoint）。"""
+    """仅裁剪 + 召回（**不含摘要**）。
+
+    保留为模块级函数：不依赖具体 model，便于测试与独立使用。
+    主程序 `main()` 用的是 `_build_apply_context_manager(model)`，
+    在裁剪基础上额外做上下文压缩。
+    """
     source_messages = request.state.get("messages") or request.messages
     prepared = context_manager.prepare(
         source_messages,
         request.runtime.context.user_id,
         memory_store,
+        thread_id=_thread_id_of(request),
     )
     return handler(
         request.override(
@@ -545,7 +686,7 @@ def main() -> None:
             *memory_tools,
         ],
         middleware=[
-            apply_context_manager,
+            _build_apply_context_manager(model),
             ToolErrorMiddleware(on_error=on_tool_error),
         ],
         checkpointer=checkpointer,
