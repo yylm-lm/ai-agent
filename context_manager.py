@@ -56,12 +56,19 @@ MATCH_RATIO = 0.5
 MIN_QUERY_UNITS = 3
 
 # 压缩阈值（见 ContextManager.build_view）
-# SUMMARIZE_MIN_TOKENS：被 prune 丢弃的部分超过多少 token 才值得压成摘要。
-#   注意：这里用的是「被丢弃部分」的大小，不是「模型上下文窗口」。
-#   本项目的 prune(keep_turns=6) 把送给模型的量钉在 ~800 tokens，
-#   而 deepseek-flash 窗口是 1M——若按窗口 80% 触发要聊 6000+ 轮，
-#   永远等不到，等于没实现。所以阈值锚定在「信息真正开始丢失的位置」。
-SUMMARIZE_MIN_TOKENS = 800
+#
+# 语义：**只有当上下文接近模型窗口上限时才压缩**。
+# 平时所有历史都原样送给模型，不做任何裁剪。
+#
+# CONTEXT_WINDOW_TOKENS：模型上下文窗口大小（deepseek-flash = 1,048,576）。
+CONTEXT_WINDOW_TOKENS = 1_048_576
+# SUMMARIZE_AT_RATIO：用到窗口的这个比例就触发压缩（留 20% 余量给输出）。
+SUMMARIZE_AT_RATIO = 0.8
+# SUMMARIZE_AT_TOKENS：上面两者的乘积，实际比较用的阈值。
+SUMMARIZE_AT_TOKENS = int(CONTEXT_WINDOW_TOKENS * SUMMARIZE_AT_RATIO)
+# SUMMARIZE_KEEP_TURNS：压缩时保留最近几轮**原文**不压。
+# 最近几轮通常和当前问题最相关，逐字保留比摘要更可靠。
+SUMMARIZE_KEEP_TURNS = 6
 
 
 def message_role(message: Any) -> str:
@@ -94,19 +101,33 @@ def latest_user_query(messages: list[Any]) -> str:
 
 
 class ContextManager:
+    """决定「这一轮模型看到什么」。
+
+    核心原则：**平时不裁剪，全部历史都给模型看**；
+    只有当上下文接近模型窗口上限（默认 80%）时，才把最老的部分压成摘要。
+
+    这与早期版本不同：早期每轮都用 `prune(keep_turns=6)` 截断，
+    导致第 7 轮起模型就看不到更早的内容——那是不合理的设计。
+    """
+
     def __init__(
         self,
-        keep_turns: int = 6,
+        keep_turns: int | None = None,
         keep_last: int | None = None,
         max_related_per_category: int = 5,
-        summarize_min_tokens: int = SUMMARIZE_MIN_TOKENS,
+        summarize_at_tokens: int = SUMMARIZE_AT_TOKENS,
+        summarize_keep_turns: int = SUMMARIZE_KEEP_TURNS,
+        context_window_tokens: int = CONTEXT_WINDOW_TOKENS,
     ):
-        # keep_last 仅作兼容：若传入则按「约每轮 4 条」粗算轮次
+        # keep_last 仅作兼容旧调用：按「约每轮 4 条」粗算轮次
         if keep_last is not None:
             keep_turns = max(1, (keep_last + 3) // 4) if keep_last > 0 else 0
+        # keep_turns 为 None = 不按轮次裁剪（默认行为）
         self.keep_turns = keep_turns
         self.max_related_per_category = max_related_per_category
-        self.summarize_min_tokens = summarize_min_tokens
+        self.summarize_at_tokens = summarize_at_tokens
+        self.summarize_keep_turns = summarize_keep_turns
+        self.context_window_tokens = context_window_tokens
         # 摘要缓存：{thread_id: {"covered": tuple[消息id], "text": str}}
         # 记录「这段摘要已经覆盖到哪条消息」，用于增量更新。
         self._summary_cache: dict[str, dict[str, Any]] = {}
@@ -118,6 +139,9 @@ class ContextManager:
         keep_last: int | None = None,
     ) -> list[Any]:
         """按完整 user 轮次裁剪视图，不修改 Checkpoint 全量历史。
+
+        **默认不裁剪**：`keep_turns=None` 且 `self.keep_turns=None` 时原样返回。
+        只有显式指定轮次时才截断（保留该能力用于特殊场景/测试）。
 
         keep_last 兼容旧调用：
         - keep_last=0 → 空列表（修复 messages[-0:] 返回全量的 bug）
@@ -131,6 +155,10 @@ class ContextManager:
             turns = max(1, (keep_last + 3) // 4)
         else:
             turns = self.keep_turns if keep_turns is None else keep_turns
+
+        # 不指定轮次 = 不裁剪（默认）
+        if turns is None:
+            return list(messages)
 
         if turns < 0:
             raise ValueError("keep_turns must be >= 0")
@@ -322,9 +350,10 @@ class ContextManager:
     ) -> tuple[list[Any], list[Any]]:
         """把消息切成 (需要摘要的旧部分, 原样保留的近期部分)。
 
-        切点与 prune 一致（按完整 user 轮次），保证摘要与保留部分不重叠。
+        切点按完整 user 轮次（保留最近 `summarize_keep_turns` 轮原文），
+        保证摘要部分与保留部分不重叠、不切碎 tool 链。
         """
-        keep = self.keep_turns
+        keep = self.summarize_keep_turns
         if keep <= 0:
             return list(messages), []
         user_indexes = [
@@ -335,35 +364,58 @@ class ContextManager:
         cutoff = user_indexes[-keep]
         return list(messages[:cutoff]), list(messages[cutoff:])
 
+    def should_summarize(self, messages: list[Any]) -> bool:
+        """上下文是否已经接近模型窗口上限，需要压缩。
+
+        **判据是「全部消息」的总量，不是「被丢弃部分」**——
+        因为默认不裁剪，所有消息都要送给模型，只有总量逼近窗口才需要腾地方。
+        """
+        if not messages:
+            return False
+        return count_tokens_approximately(list(messages)) >= self.summarize_at_tokens
+
     def build_view(
         self,
         messages: list[Any],
         thread_id: str = "",
         summarize: Any = None,
     ) -> dict[str, Any]:
-        """生成「本轮视图」：近期原样 + 更早部分压缩成摘要。
+        """生成本轮视图。
+
+        行为分两种情况：
+
+        1. **未接近窗口上限**（绝大多数情况）：原样返回全部消息，不压缩。
+        2. **接近上限**：保留最近 `summarize_keep_turns` 轮原文，
+           更早的部分压成摘要放进 system。
 
         与官方 SummarizationMiddleware 的关键区别：
         本方法**只返回视图**，绝不改写 state / Checkpoint。
-        调用方（中间件）只把结果用于本次请求。
 
         Args:
             messages: Checkpoint 里的全量消息。
             thread_id: 会话标识，用于隔离摘要缓存。
-            summarize: 可调用对象 ``(旧消息列表) -> str``。
-                为 None 时退化为纯 prune（不压缩）。
+            summarize: 可调用对象 ``(旧消息列表, previous=旧摘要) -> str``。
+                为 None 时退化为纯裁剪/不压缩。
 
         Returns:
-            {"messages": 近期消息, "summary": 摘要文本, "compressed": 是否压缩}
+            {"messages": 送模型的消息, "summary": 摘要文本, "compressed": 是否压缩}
         """
-        recent = self.prune(messages)
+        # ① 没到窗口上限 → 全部给模型，不压缩
+        if not self.should_summarize(messages):
+            return {"messages": list(messages), "summary": "", "compressed": False}
+
+        # ② 到了上限，但没提供摘要能力 → 退回按轮次裁剪（硬限保护）
         if summarize is None:
-            return {"messages": recent, "summary": "", "compressed": False}
+            return {
+                "messages": self.prune(messages, keep_turns=self.summarize_keep_turns),
+                "summary": "",
+                "compressed": False,
+            }
 
         old, kept = self._split_for_summary(messages)
         if not old:
             self._summary_cache.pop(thread_id, None)
-            return {"messages": recent, "summary": "", "compressed": False}
+            return {"messages": list(messages), "summary": "", "compressed": False}
 
         # 增量：只对「尚未被摘要覆盖」的消息调用 summarize
         cache = self._summary_cache.get(thread_id)
@@ -373,14 +425,6 @@ class ContextManager:
         if cache and old_ids[: len(covered)] == list(covered):
             fresh = old[len(covered):]
             if not fresh:
-                return {
-                    "messages": kept,
-                    "summary": cache["text"],
-                    "compressed": True,
-                }
-            # 增量追加。但如果新增内容还很少，先沿用旧摘要、等攒够再合并，
-            # 避免每轮都花一次 LLM 调用（成本随轮次线性增长）。
-            if not self.should_summarize(fresh):
                 return {
                     "messages": kept,
                     "summary": cache["text"],
@@ -401,12 +445,6 @@ class ContextManager:
         }
         return {"messages": kept, "summary": text, "compressed": True}
 
-    def should_summarize(self, old_messages: list[Any]) -> bool:
-        """被丢弃的部分是否大到值得花一次 LLM 调用去压缩。"""
-        if not old_messages:
-            return False
-        return count_tokens_approximately(list(old_messages)) >= self.summarize_min_tokens
-
     def prepare(
         self,
         messages: list[Any],
@@ -416,15 +454,20 @@ class ContextManager:
         thread_id: str = "",
         summarize: Any = None,
     ) -> dict[str, Any]:
-        """一次完成：裁剪视图 + 召回 + 组装（供模型调用前使用）。"""
+        """一次完成：生成视图（压缩/裁剪）+ 召回 + 组装（供模型调用前使用）。"""
         query = latest_user_query(messages)
         view = self.build_view(messages, thread_id=thread_id, summarize=summarize)
+        # 若显式设置了 keep_turns（默认 None = 不裁剪），在视图上再套一层硬裁剪。
+        # 这样 prepare() 与 prune() 对 keep_turns 的语义保持一致。
+        view_messages = view["messages"]
+        if self.keep_turns is not None:
+            view_messages = self.prune(view_messages, keep_turns=self.keep_turns)
         memories = self.recall(user_id, query, store)
         system = self.assemble(
             system_policy, memories, query, earlier_context=view["summary"]
         )
         return {
-            "messages": view["messages"],
+            "messages": view_messages,
             "system": system,
             "query": query,
             "memories": memories,

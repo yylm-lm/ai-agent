@@ -104,12 +104,12 @@ Checkpointer 加载该 thread 的全量 messages
 middleware: _build_apply_context_manager(model)
     → ContextManager.prepare()
         1) build_view
-             a) prune       按完整 user 轮次裁剪近期对话
-             b) summarize   更早的轮次压成摘要（超阈值才做，增量缓存）
+             未达窗口 80%  → 全部消息原样给模型（默认路径，不压缩）
+             达到窗口 80%  → 更早的轮次压成摘要，保留最近 6 轮原文
         2) recall      召回相关长期记忆
         3) assemble    拼 system（策略 + Earlier Context + Current Task + Related Memory）
     ↓
-模型基于「近期对话 + 组装好的 system」思考
+模型基于「全部/近期对话 + 组装好的 system」思考
     ↓
 可选：调用工具（天气 / 计算器 / 记忆读写）
     ↓
@@ -264,7 +264,7 @@ ToolMessage status=error: 工具 calculator 执行失败：ZeroDivisionError...
 | `prune` | 按 **user 轮次**裁剪；一轮 = 从某条 user 到下一条 user 之前的所有消息（含 tool 链）。`keep_last=0` 返回空列表（避免 Python `messages[-0:]` 返回全量的坑） |
 | `recall` | 必带 `profile`/`preference`；`project`/`knowledge` 走 `_is_related` 三条信号判定；有停用词过滤 |
 | `build_view` | **本轮视图**：近期原样 + 更早部分压缩成摘要（见 7.2）。**不写 state** |
-| `should_summarize` | 被丢弃部分是否大到值得花一次 LLM 调用（阈值 `summarize_min_tokens`） |
+| `should_summarize` | 全部消息总 token 是否达到窗口阈值（`summarize_at_tokens`） |
 | `assemble` | 拼 system：策略 + `## Earlier Context (compressed)` + `## Current Task` + `## Related Memory` |
 | `prepare` | 上面几步打包，返回 `messages` / `system` / `query` / `memories` / `summary` / `compressed` |
 | `_is_related` | 单条记忆的相关性判定（见 7.1） |
@@ -278,7 +278,8 @@ ToolMessage status=error: 工具 calculator 执行失败：ZeroDivisionError...
 - 已注入记忆时少查 `get_memory`
 - 何时必须调计算器 / 天气 / 记忆工具
 
-默认配置：`keep_turns=6`，每类相关记忆最多 5 条，`summarize_min_tokens=800`。
+默认配置：**不裁剪**（`keep_turns=None`），每类相关记忆最多 5 条，
+窗口 80%（838,860 tokens）触发压缩，压缩时保留最近 6 轮原文。
 
 ### 7.1 召回判定规则（`_is_related`）
 
@@ -309,41 +310,50 @@ MIN_QUERY_UNITS = 3      # 防止 "缓存" 这类极短提问命中即 100% 而�
 
 ### 7.2 上下文压缩（`build_view`）
 
-**问题**：`prune` 只是**丢弃**旧轮次。第 1 轮说过的关键信息，第 7 轮起
-模型就再也看不到了——信息没消失（Checkpoint 里还在），但**没有机制捞回来**。
+**原则：平时不裁剪，全部历史都给模型看；只有接近窗口上限才压缩。**
 
-**截断 vs 压缩**：
+早期版本是**每轮**用 `prune(keep_turns=6)` 截断，导致第 7 轮起模型就看不到
+更早的内容。那是不合理的设计，已修正（`keep_turns` 默认改为 `None` = 不裁剪）。
 
 ```text
-截断（prune）：轮1..5 ✂️ 直接扔 ──→ 轮6 轮7 轮8     ← 轮1 的信息永久失明
-压缩（新增）：  轮1..5 🗜️ → [摘要] ──→ 轮6 轮7 轮8   ← 要点保留在摘要里
+平时（绝大多数情况）：
+  Checkpoint 全量 ────────────────→ 模型全部看到
+
+接近窗口 80% 时：
+  轮1..N 🗜️ → [摘要]  +  最近 6 轮原文 ──→ 模型
 ```
 
 **实现要点**：
 
 | 要点 | 说明 |
 |------|------|
+| **默认不裁剪** | `keep_turns=None`，所有消息原样送模型 |
 | **只改视图** | `build_view` 返回新列表，绝不改写 state / Checkpoint |
-| 触发条件 | 被丢弃部分 ≥ `summarize_min_tokens`（默认 800）才摘要 |
-| 增量 | 已摘要过的消息不再重复摘要；新增部分攒够阈值才合并 |
+| 触发条件 | 全部消息总 token ≥ `SUMMARIZE_AT_TOKENS`（窗口 80%） |
+| 压缩策略 | 保留最近 `SUMMARIZE_KEEP_TURNS` 轮原文，更早的压成摘要 |
+| 增量 | 已摘要过的消息不重复摘要 |
 | 降级 | 摘要模型失败 → 退回旧摘要（或空），**不打断对话** |
 | 会话隔离 | 缓存键是 `thread_id`，不同会话互不干扰 |
 
-**为什么阈值是 800 tokens 而不是「接近上下文窗口」**：
-
-`deepseek-flash` 窗口是 **1,048,576 tokens**。若按窗口 80% 触发，
-需要约 **6,600 轮**对话——而信息在第 7 轮就丢了，永远等不到。
-`prune(keep_turns=6)` 又把送模型的量钉在 ~800 tokens，
-所以**按窗口触发与截断互相抵消**，等于没实现。
-
-阈值锚定在「信息真正开始丢失的位置」：
+阈值定义在文件顶部：
 
 ```python
-SUMMARIZE_MIN_TOKENS = 800   # 约等于 keep_turns=6 一轮窗口的量
+CONTEXT_WINDOW_TOKENS = 1_048_576              # deepseek-flash 窗口
+SUMMARIZE_AT_RATIO    = 0.8                    # 用到 80% 就压，留余量给输出
+SUMMARIZE_AT_TOKENS   = 838_860                # 上面两者相乘
+SUMMARIZE_KEEP_TURNS  = 6                      # 压缩时保留最近 6 轮原文
 ```
 
-实测效果：20 轮短对话只触发 **1 次**摘要；长对话按需触发。
-不会每轮都烧一次 LLM 调用。
+**为什么保留最近 N 轮原文**：最近几轮通常和当前问题最相关，
+逐字保留比摘要更可靠；只把"更早的"压掉。
+
+**成本**：未达阈值时**零额外调用**（实测 20 轮 0 次）；
+触发后每次压缩消耗 1 次模型调用。
+
+> **设计教训**：我最初把阈值定成「被丢弃部分 ≥ 800 tokens」，
+> 理由是「prune 把输入钉在 800，窗口阈值永远够不着」。
+> 但那是在**为错误的前提做论证**——每轮截断本身就不该发生。
+> 正确做法是先修正截断行为，再按真实语义（窗口 80%）定阈值。
 
 ---
 
@@ -522,25 +532,33 @@ RECALL_MAX_FALSE_POSITIVES = 0    # 误召回必须为 0
 
 ### 12.4 关键教训：评估集必须「能失败」
 
-本项目建设过程中真实踩过**两次**覆盖漏洞：
+本项目建设过程中真实踩过**三次**覆盖漏洞，模式完全相同：
 
 **第一次**：信号 3（重叠比例）只被 **1 条**样本覆盖，其余正例都被信号 1/2 兜住。
-于是把 `MATCH_RATIO` 从 0.5 改成 0.99（近乎失效），评估集**照样全绿**。
+把 `MATCH_RATIO` 从 0.5 改成 0.99（近乎失效），评估集**照样全绿**。
 修法：补 3 条「只靠比例通过、ratio 落在 0.5~0.57 临界区」的样本。
 
-**第二次**（接入压缩时）：阈值样本全部**显式传参**
-（`ContextManager(summarize_min_tokens=threshold)`），
-所以把模块常量 `SUMMARIZE_MIN_TOKENS` 改成 0，评估集**依然全绿**。
-修法：补 2 条守「默认值」的样本——
-`ContextManager()` 的默认值必须等于常量，且常量必须是正数。
+**第二次**：阈值样本全部**显式传参**，所以把模块常量
+`SUMMARIZE_MIN_TOKENS` 改成 0，评估集**依然全绿**。
+修法：补守「默认值」的样本。
 
-两次都是同一个模式：**样本没覆盖到那个变量**。
-所以 `agent.md` 第 1 条补了一条硬性要求：
+**第三次**（最容易犯的一种）：断言写成
+`len(view["messages"]) == SUMMARIZE_KEEP_TURNS * 2`——
+**用常量做期望值**。常量被改成 0 时，期望值也跟着变 0，
+两边永远相等，等于完全没守住。
+修法：期望值必须写**字面量**（`== 12`），并额外断言常量本身是 6。
+
+> **写评估样本的两条铁律**
+> 1. 期望值用字面量，不要用被测代码里的常量/变量。
+> 2. 加完样本必须故意破坏代码，确认 `run_evals.py` 返回非 0。
+
+三次都是同一个根源：**样本没真正覆盖到那个变量**。
+所以 `agent.md` 第 1 条把它写成了硬性要求：
 
 > 加样本后**必须**故意破坏对应代码，确认 `run_evals.py` 返回非 0。
 > 破坏后仍通过 = 该样本没覆盖到 = 假的保护。
 
-**这个检查不是形式主义**——两次都是它抓出来的。
+**这个检查不是形式主义**——三次全是它抓出来的。
 
 ### 12.5 「测完就删」的例外
 

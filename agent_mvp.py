@@ -464,14 +464,13 @@ def _build_apply_context_manager(model):
 
     @wrap_model_call
     def apply_context_manager(request, handler):
-        """裁剪视图 + 压缩旧轮次 + 召回 + 组装 system（**不改 Checkpoint**）。"""
+        """压缩（仅超阈值时）+ 召回 + 组装 system（**不改 Checkpoint**）。"""
         source_messages = request.state.get("messages") or request.messages
         thread_id = _thread_id_of(request)
 
-        # 只有被丢弃的部分足够大时才摘要（否则白花一次 LLM 调用）
+        # 平时不裁剪、不压缩；只有总量接近窗口上限时才传 summarize
         cm = context_manager
-        old, _kept = cm._split_for_summary(source_messages)
-        use_summarize = summarize if cm.should_summarize(old) else None
+        use_summarize = summarize if cm.should_summarize(source_messages) else None
 
         prepared = cm.prepare(
             source_messages,
@@ -492,11 +491,11 @@ def _build_apply_context_manager(model):
 
 @wrap_model_call
 def apply_context_manager(request, handler):
-    """仅裁剪 + 召回（**不含摘要**）。
+    """仅召回 + 组装 system（**不含压缩**）。
 
     保留为模块级函数：不依赖具体 model，便于测试与独立使用。
     主程序 `main()` 用的是 `_build_apply_context_manager(model)`，
-    在裁剪基础上额外做上下文压缩。
+    在召回基础上额外做上下文压缩。
     """
     source_messages = request.state.get("messages") or request.messages
     prepared = context_manager.prepare(
