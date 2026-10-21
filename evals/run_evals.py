@@ -32,6 +32,12 @@ from cases import (  # noqa: E402
     PRUNE_KEEP_LAST_EMPTY,
     RECALL_CASES,
     RECALL_KNOWN_LIMITS,
+    RETRIEVAL_CONFLICT_CASES,
+    RETRIEVAL_HISTORY,
+    RETRIEVAL_NEGATIVE,
+    RETRIEVAL_POSITIVE,
+    RETRIEVAL_VAGUE_BUT_OK,
+    RETRIEVAL_WEAK_CASES,
     TOOL_ERROR_CASES,
 )
 
@@ -40,6 +46,9 @@ from cases import (  # noqa: E402
 # ---------------------------------------------------------------------------
 RECALL_MIN_ACCURACY = 0.90
 RECALL_MAX_FALSE_POSITIVES = 0
+# 混合检索：正例召回率下限 / 反例必须全部拒答
+RETRIEVAL_MIN_RECALL = 1.0
+RETRIEVAL_MAX_FALSE_ANSWER = 0
 
 GREEN = "\033[32m"
 RED = "\033[31m"
@@ -73,7 +82,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/3] 召回（记忆该不该注入）")
+    print("\n[1/5] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -135,7 +144,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/3] 上下文裁剪（prune）")
+    print("\n[2/5] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -194,7 +203,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/3] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/5] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -244,7 +253,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/4] 上下文压缩")
+    print("\n[4/5] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -420,6 +429,207 @@ def eval_compression(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 套件 5：混合检索（冷存储 + 语义）
+# ---------------------------------------------------------------------------
+def eval_retrieval(r: Results) -> None:
+    """父子块检索：子块精准匹配，返回整轮 + 命中高亮。
+
+    设计见 ARCHITECTURE.md 第 14 节。核心：
+      - 检索单元 = 句子（子块），精准
+      - 返回单元 = 整轮问答（父块），完整
+      - 高亮 = 命中的那句，告诉模型重点
+    """
+    print("\n[5/6] 父子块检索")
+
+    import tempfile
+
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from cold_store import ColdStore
+
+    def build_store(rows, name):
+        path = os.path.join(tempfile.mkdtemp(), f"{name}.db")
+        st = ColdStore(path)
+        msgs = []
+        for role, content in rows:
+            msgs.append(HumanMessage(content) if role == "human"
+                        else AIMessage(content))
+        st.index_turns("t", msgs)
+        return st
+
+    store = build_store(RETRIEVAL_HISTORY, "main")
+    print(f"         {DIM}语义={store.semantic_available} "
+          f"重排={store.rerank_available}{RESET}")
+
+    # --- 正例召回 ---
+    # 必须同时检查「关键词在结果里」和「没被误拒」。
+    # 只查关键词会漏掉「召回对了但被误拒」的情况（实测踩过）。
+    misses = []
+    for query, keyword, note in RETRIEVAL_POSITIVE:
+        res = store.retrieve_turns("t", query, top_k=4)
+        blob = " ".join(x["rendered"] for x in res)
+        if keyword not in blob:
+            misses.append(f"{query!r} 未取回 {keyword}（{note}）")
+    recall_rate = 1 - len(misses) / max(len(RETRIEVAL_POSITIVE), 1)
+    for m in misses:
+        r.fail(m)
+    r.suite("检索召回率", recall_rate >= RETRIEVAL_MIN_RECALL,
+            f"{recall_rate:.0%} ({len(RETRIEVAL_POSITIVE)-len(misses)}"
+            f"/{len(RETRIEVAL_POSITIVE)})，达标线 {RETRIEVAL_MIN_RECALL:.0%}")
+
+    # --- 无关查询无结果 ---
+    false_hits = []
+    for query in RETRIEVAL_NEGATIVE:
+        res = store.retrieve_turns("t", query, top_k=3)
+        if res:
+            false_hits.append(
+                f"{query!r} 召回了 {len(res)} 轮（top: {res[0]['user'][:16]}）")
+    for m in false_hits:
+        r.fail(m)
+    r.suite("无关查询无结果", len(false_hits) <= RETRIEVAL_MAX_FALSE_ANSWER,
+            f"{len(RETRIEVAL_NEGATIVE)-len(false_hits)}"
+            f"/{len(RETRIEVAL_NEGATIVE)} 无结果")
+
+    # --- 返回整轮（父块完整性）---
+    res = store.retrieve_turns("t", "循环依赖怎么处理", top_k=1)
+    ok_full = False
+    if res:
+        top = res[0]
+        ok_full = (
+            bool(top["user"]) and bool(top["assistant"])
+            and "【用户】" in top["rendered"]
+            and "【助手】" in top["rendered"]
+        )
+        if not ok_full:
+            r.fail(f"返回的不是完整轮次：{top['rendered'][:60]!r}")
+    else:
+        r.fail("'循环依赖怎么处理' 无结果，无法验证父块完整性")
+    r.suite("返回完整问答对", ok_full)
+
+    # --- 命中高亮（方案 B）---
+    # 高亮必须落在**答案**段，不能落在问题上 ——
+    # 用户重复问同一个问题时，把问题高亮给他看毫无意义。
+    bad_hl = 0
+    for query in ["JVM 调优要看什么", "循环依赖怎么处理", "工位在哪"]:
+        res = store.retrieve_turns("t", query, top_k=1)
+        if not res:
+            bad_hl += 1
+            r.fail(f"{query!r} 无结果，无法验证高亮")
+            continue
+        rendered = res[0]["rendered"]
+        pos_mark = rendered.find("【重点】")
+        pos_asst = rendered.find("【助手】")
+        if pos_mark < 0:
+            bad_hl += 1
+            r.fail(f"{query!r} 没有高亮标记")
+        elif pos_asst < 0 or pos_mark < pos_asst:
+            bad_hl += 1
+            r.fail(f"{query!r} 高亮落在了问题段（应落在答案段）")
+    r.suite("命中高亮在答案段", bad_hl == 0, "3 条样本")
+
+    # --- 命中应落在答案子块（守住 USER_CHILD_PENALTY）---
+    # 用户的问题已经在对话历史里，检索它的价值低于检索答案。
+    # 若去掉降权，查询与历史问题相同时会命中 user 子块（实测：
+    # 「JVM 调优要看什么」从 assistant/9.00 变成 user/10.31）。
+    # 高亮策略虽然能掩盖这个差别，但「命中字段」本身是错的。
+    bad_field = 0
+    for query in ["JVM 调优要看什么", "堆溢出怎么排查", "循环依赖怎么处理"]:
+        res = store.retrieve_turns("t", query, top_k=1)
+        if not res:
+            bad_field += 1
+            r.fail(f"{query!r} 无结果")
+            continue
+        field = res[0].get("matched_field")
+        if field != "assistant":
+            bad_field += 1
+            r.fail(f"{query!r} 命中了 {field} 子块（应命中 assistant）")
+    r.suite("命中落在答案子块", bad_field == 0, "3 条样本")
+
+    # --- 模糊但相关不应无结果 ---
+    vague_bad = 0
+    for query, note in RETRIEVAL_VAGUE_BUT_OK:
+        res = store.retrieve_turns("t", query, top_k=3)
+        if not res:
+            vague_bad += 1
+            r.fail(f"{note}: {query!r} 无结果")
+    r.suite("模糊但相关有结果", vague_bad == 0,
+            f"{len(RETRIEVAL_VAGUE_BUT_OK)} 条样本")
+
+    # --- 冲突检测（子块级）---
+    # 粒度是「子块」而不是消息/轮：一轮内可能同时含正反说法，
+    # 用整轮去比会把它们混在一起，反而检测不出来。
+    bad_conflict = 0
+    for rows, query, expect, note in RETRIEVAL_CONFLICT_CASES:
+        st = build_store(rows, f"c{abs(hash(query)) % 1000}")
+        hits = st.retrieve_turns("t", query, top_k=4)
+        total = sum(len(x.get("conflicts", [])) for x in hits)
+        got = total > 0
+        if got != expect:
+            bad_conflict += 1
+            want = "应检出" if expect else "不应检出"
+            r.fail(f"{note}: {want}冲突，实际检出 {total} 组")
+    r.suite("冲突检测", bad_conflict == 0,
+            f"{len(RETRIEVAL_CONFLICT_CASES)} 条样本")
+
+    # --- 降级：无向量时 BM25 仍工作 ---
+    store._vec_ok = False
+    res = store.retrieve_turns("t", "循环依赖怎么处理", top_k=4)
+    kw_ok = any("循环依赖" in x["rendered"] or "三级缓存" in x["rendered"]
+                for x in res)
+    r.suite("向量不可用时降级到 BM25", kw_ok, f"命中 {len(res)} 轮")
+
+
+# ---------------------------------------------------------------------------
+def eval_chunking(r: Results) -> None:
+    """父子块切分：句子切分、代码块保护、高亮区间。"""
+    print("\n[6/6] 分块与高亮")
+
+    from chunking import _highlight, build_turn, split_children
+
+    # --- 基本切分 ---
+    t = build_turn(0, "遇到堆溢出怎么排查？",
+                   "建议看堆内存和 GC 日志。具体来说：先看 GC 频率，再看堆占用。")
+    ok = (len(t.children) >= 3
+          and any(c.field == "user" for c in t.children)
+          and any(c.field == "assistant" for c in t.children))
+    if not ok:
+        r.fail(f"切分结果异常：{len(t.children)} 个子块")
+    r.suite("按句切分", ok, f"{len(t.children)} 个子块")
+
+    # --- 代码块不被切碎 ---
+    code = "先看这段：\n```java\npublic class A {\n  int x;\n}\n```\n然后再分析。"
+    kids = split_children(code, "assistant")
+    fence_count = sum(1 for c in kids if "```" in c.text)
+    ok_code = fence_count == 1 and any(
+        "```java" in c.text and "}" in c.text for c in kids)
+    if not ok_code:
+        r.fail(f"代码块被切碎：{fence_count} 块含围栏")
+    r.suite("代码块整块保留", ok_code, f"{fence_count} 块含围栏")
+
+    # --- 无标点文本仍可检索 ---
+    kids2 = split_children("堆内存和 GC 日志", "assistant")
+    ok_np = len(kids2) == 1 and kids2[0].text == "堆内存和 GC 日志"
+    if not ok_np:
+        r.fail(f"无标点文本切分异常：{[c.text for c in kids2]}")
+    r.suite("无标点文本作为单块", ok_np)
+
+    # --- 超长句按逗号切 ---
+    long_sent = "这是第一段很长的内容，" * 20
+    kids3 = split_children(long_sent, "assistant")
+    ok_long = len(kids3) > 1 and max(len(c.text) for c in kids3) <= 170
+    if not ok_long:
+        r.fail(f"超长句未正确切分：{len(kids3)} 块")
+    r.suite("超长句按逗号切", ok_long, f"{len(kids3)} 块")
+
+    # --- 高亮区间合并 ---
+    out = _highlight("abcdefghij", [(2, 5), (4, 7)])
+    ok_hl = out.count("【重点】") == 1
+    if not ok_hl:
+        r.fail(f"重叠区间重复标记：{out}")
+    r.suite("高亮重叠区间合并", ok_hl, out)
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
@@ -430,6 +640,8 @@ def main() -> int:
     eval_prune(r)
     eval_tool_errors(r)
     eval_compression(r)
+    eval_retrieval(r)
+    eval_chunking(r)
 
     print()
     print("=" * 68)

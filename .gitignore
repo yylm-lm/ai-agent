@@ -1,5 +1,8 @@
 .env
 __pycache__/
 *.db
+# SQLite WAL 模式的附属文件（agent.db-shm / agent.db-wal）
+*.db-shm
+*.db-wal
 .idea/
 venv/

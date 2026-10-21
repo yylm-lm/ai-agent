@@ -10,11 +10,15 @@
 3.每一次对代码进行修改都要同步更新文档（至少维护 ARCHITECTURE.md）：结构/流程/模块职责/配置有变时写清；文档与代码同一批提交
 4.改动下列任何一处后，先跑 `.\venv\Scripts\python.exe evals\run_evals.py` 再提交：
    `recall` / `prune` / `build_view` / 压缩阈值 / `on_tool_error` / `MemoryStore` /
-   工具定义 / 依赖版本。
+   `cold_store` / `chunking` / 检索阈值 / 工具定义 / 依赖版本。
    它不联网、几秒跑完；返回非 0 说明有退化。
+   注意：它会加载 embedding 与 reranker 模型，首次较慢。
 5.依赖一律用项目 venv（`.\venv\Scripts\python.exe`），不要用系统全局 Python。
    新增依赖要同步更新 `requirements.txt`（**必须纯 ASCII**，中文注释会让
    `pip install -r` 在 GBK 环境直接报错）。
 6.上下文压缩**只能改本轮视图**，绝不改写 Checkpoint。
    若某改动需要写 state（如换用框架的 SummarizationMiddleware），
    先想清楚会不会破坏「全量可回溯」，并在文档里写清取舍。
+7.检索相关的阈值（距离、重排分、降权）**必须按当前检索单元标定**。
+   实测教训：`max_distance` 按「单条消息」标定得到 0.96，
+   改成「子块」后把正确答案挡在候选外。换粒度就要重新标。
