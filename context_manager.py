@@ -311,8 +311,9 @@ class ContextManager:
         memories: list[dict],
         query: str,
         earlier_context: str = "",
+        retrieved: list[dict] | None = None,
     ) -> str:
-        """组装 system：策略 + 早期上下文摘要 + 当前任务 + 相关记忆。"""
+        """组装 system：策略 + 早期摘要 + 检索到的历史 + 当前任务 + 相关记忆。"""
         lines = [system_policy.strip(), ""]
         if earlier_context:
             lines += [
@@ -320,6 +321,22 @@ class ContextManager:
                 earlier_context.strip(),
                 "",
             ]
+        if retrieved:
+            # 从冷存储检索到的历史轮次。整轮返回（含提问语境），
+            # 命中句用【重点】标出，提示模型重点在哪。
+            lines.append("## Retrieved History")
+            lines.append(
+                "以下是从历史对话中检索到的相关轮次。"
+                "【重点】标注的是与当前问题最相关的句子。"
+            )
+            for i, r in enumerate(retrieved, start=1):
+                lines.append(f"[{i}] {r.get('rendered', '')}")
+                for c in r.get("conflicts", []) or []:
+                    lines.append(
+                        f"    注意：该轮内部存在冲突 —— "
+                        f"「{c['a']}」与「{c['b']}」（{c['why']}）"
+                    )
+            lines.append("")
         lines += [
             "## Current Task",
             (query or "").strip() or "(empty)",
@@ -453,8 +470,14 @@ class ContextManager:
         system_policy: str = SYSTEM_POLICY,
         thread_id: str = "",
         summarize: Any = None,
+        cold_store: Any = None,
+        retrieve_top_k: int = 3,
     ) -> dict[str, Any]:
-        """一次完成：生成视图（压缩/裁剪）+ 召回 + 组装（供模型调用前使用）。"""
+        """一次完成：生成视图（压缩/裁剪）+ 召回 + 冷存储检索 + 组装。
+
+        `cold_store` 提供时，会按当前问题检索历史原文（父子块检索），
+        结果以整轮形式注入 system 的 `## Retrieved History`。
+        """
         query = latest_user_query(messages)
         view = self.build_view(messages, thread_id=thread_id, summarize=summarize)
         # 若显式设置了 keep_turns（默认 None = 不裁剪），在视图上再套一层硬裁剪。
@@ -463,14 +486,28 @@ class ContextManager:
         if self.keep_turns is not None:
             view_messages = self.prune(view_messages, keep_turns=self.keep_turns)
         memories = self.recall(user_id, query, store)
+
+        # 冷存储检索：从历史原文里取回相关轮次。
+        # 失败不影响主流程（降级为不注入历史）。
+        retrieved: list[dict] = []
+        if cold_store is not None and thread_id and query:
+            try:
+                retrieved = cold_store.retrieve_turns(
+                    thread_id, query, top_k=retrieve_top_k)
+            except Exception:
+                retrieved = []
+
         system = self.assemble(
-            system_policy, memories, query, earlier_context=view["summary"]
+            system_policy, memories, query,
+            earlier_context=view["summary"],
+            retrieved=retrieved,
         )
         return {
             "messages": view_messages,
             "system": system,
             "query": query,
             "memories": memories,
+            "retrieved": retrieved,
             "summary": view["summary"],
             "compressed": view["compressed"],
         }

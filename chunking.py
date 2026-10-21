@@ -41,6 +41,15 @@ MIN_CHILD_LEN = 4
 # 子块最长长度。超过则按逗号再切。
 MAX_CHILD_LEN = 160
 
+# 单条消息最多切多少个子块。
+#
+# 为什么需要上限：一条 800 字符的回答能切出 46 块，长回答（含代码）
+# 可达 200+ 块。每块都要跑一次 embedding，索引会非常慢。
+# 实测：3 轮真实对话产生了 165 个子块。
+#
+# 超过上限时**合并相邻短块**，而不是直接丢弃 —— 丢弃会丢信息。
+MAX_CHILDREN_PER_FIELD = 40
+
 
 @dataclass
 class Child:
@@ -180,7 +189,42 @@ def split_children(text: str, field_name: str = "assistant") -> list[Child]:
 
     # 按位置排序，便于高亮
     children.sort(key=lambda c: c.start)
+
+    # 数量超限时合并相邻短块（不丢弃，避免丢信息）
+    if len(children) > MAX_CHILDREN_PER_FIELD:
+        children = _merge_to_limit(children, MAX_CHILDREN_PER_FIELD)
+
     return children
+
+
+def _merge_to_limit(children: list[Child], limit: int) -> list[Child]:
+    """把相邻子块合并到不超过 limit 个。
+
+    做法：按目标块数均分成若干组，每组拼成一个子块，
+    区间取该组首尾（这样高亮仍能覆盖整组）。
+    """
+    n = len(children)
+    if n <= limit:
+        return children
+
+    group_size = (n + limit - 1) // limit
+    merged: list[Child] = []
+    for i in range(0, n, group_size):
+        group = children[i:i + group_size]
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        text = " ".join(c.text for c in group)
+        # 合并后超过上限的，截断（保留前缀，仍可检索）
+        if len(text) > MAX_CHILD_LEN * 2:
+            text = text[:MAX_CHILD_LEN * 2]
+        merged.append(Child(
+            text=text,
+            start=group[0].start,
+            end=group[-1].end,
+            field=group[0].field,
+        ))
+    return merged
 
 
 def build_turn(turn_index: int, user_content: str,

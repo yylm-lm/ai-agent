@@ -38,10 +38,18 @@
 | `requirements.txt` | 直接依赖清单（已钉版本，**纯 ASCII**，见 10.2） |
 | `evals/` | **行为评估集**（常驻，不删）：`cases.py` 样本 + `run_evals.py` 跑分 |
 | `.env` | `DEEPSEEK_API_KEY`（本地密钥，**已被 git 忽略、不在版本库里**） |
-| `.gitignore` | 忽略 `.env` / `__pycache__` / `*.db` / `*.db-shm` / `*.db-wal` / `.idea` / `venv` |
+| `.gitignore` | 忽略 `.env` / `__pycache__` / `*.db` / `*.db-shm` / `*.db-wal` / `.models/` / `.idea` / `venv` |
 | `agent.db` | SQLite：Checkpoint 表 + `memories` 长期记忆表（本地数据，不入库） |
+| `cold.db` | SQLite：冷存储索引（turns / children / vec_children，本地数据，不入库） |
+| `.models/` | **本地模型缓存**（约 1.2GB，不入库）：embedding + reranker |
 | `venv/` | 项目虚拟环境（本地，不入库） |
 | `ARCHITECTURE.md` | 本文档 |
+
+> **模型缓存必须在项目内，不能放 `%TEMP%`**。
+> 本机 HuggingFace 连不上（`huggingface.co` 与 `hf-mirror.com` 均超时），
+> 模型一旦被清掉就**无法重新下载**，向量化会永久不可用。
+> 而 fastembed 默认缓存到 `%TEMP%/fastembed_cache`，任何磁盘清理都可能删掉。
+> 现已固定到 `.models/fastembed_cache`（`cold_store.DEFAULT_CACHE_DIR`）。
 
 > **密钥约定**：`.env` 只存在本地，永不提交。
 > 已执行 `git rm --cached .env` 使其脱离版本控制；`.gitignore` 第 1 行 `.env` 生效。
@@ -705,6 +713,58 @@ DUPLICATE_QUERY_PENALTY = 4.0   # 查询与历史问题高度重复时再加罚
 
 且必须**跨轮**：矛盾常出现在不同轮（第 1 轮说"是 1/4"，
 第 2 轮说"不对，应该是 1GB"）。只在轮内比较会漏掉这类。
+
+### 13.8 接入主程序（两个中间件）
+
+`_build_apply_context_manager(model, cold_store=...)` 返回**一个列表**：
+
+| 中间件 | 时机 | 做什么 |
+|--------|------|--------|
+| `wrap_model_call` | 模型**回答前** | 检索历史 + 压缩 + 组装 system |
+| `after_model` | 模型**回答后** | 把完整问答对索引进冷存储 |
+
+**为什么索引必须放在 `after_model`**
+
+`wrap_model_call` 在模型回答之前执行，此时 Checkpoint 里只有 user 消息，
+索引进去的轮次 `assistant_content` 是空的。结果库里永远只有问题、
+没有答案，检索命不中答案 —— 实测踩过（3 轮对话只有 1 个子块）。
+
+`after_model` 在回答之后执行，能拿到完整问答对。
+
+**为什么检索要早于索引**
+
+若先索引当前轮，当前问题会立刻被自己检索到（距离 0、分数最高），
+把真正的历史挤掉。先检索、后索引，检索的才是「此前」的历史。
+
+### 13.9 子块数量上限
+
+一条 800 字符的回答能切出 46 块；真实长回答（含代码）可达 200+ 块。
+每块都要跑一次 embedding，索引会很慢（实测 3 轮真实对话产生 165 块）。
+
+```python
+MAX_CHILDREN_PER_FIELD = 40
+```
+
+超限时**合并相邻短块**而不是丢弃 —— 实测 46 块降到 24 块，
+总字符数基本不变（765 → 787），信息没丢。
+
+### 13.10 模型缓存位置（重要）
+
+```python
+DEFAULT_CACHE_DIR = <项目根>/.models/fastembed_cache
+```
+
+**不能放 `%TEMP%`**。本机 HuggingFace 连不上，模型被清掉就无法重新下载，
+向量化会永久不可用。而 fastembed 默认缓存到 `%TEMP%/fastembed_cache`。
+
+`ColdStore.health()` 可查当前状态与降级原因：
+
+```python
+{"vec_extension": True, "semantic": True, "rerank": True,
+ "dim": 512, "cache_dir": "...", "last_error": ""}
+```
+
+主程序启动时会打印这行，向量不可用时明确提示原因，而不是静默降级。
 
 ---
 

@@ -3,6 +3,7 @@ from langchain_core.tools import tool
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     ToolErrorMiddleware,
+    after_model,
     wrap_model_call,
 )
 from langchain_core.messages import SystemMessage
@@ -457,14 +458,32 @@ def _thread_id_of(request) -> str:
     return str(getattr(ctx, "user_id", "") or "")
 
 
-def _build_apply_context_manager(model):
-    """生成挂到 create_agent 上的中间件（需要 model 来生成摘要）。"""
+def _build_apply_context_manager(model, cold_store=None):
+    """生成挂到 create_agent 上的中间件。
+
+    返回 **一个列表**（两个中间件）：
+      1. `wrap_model_call`：检索历史 + 压缩 + 组装 system
+      2. `after_model`：模型回答之后，把完整问答对索引进冷存储
+
+    为什么索引要放在 after_model
+    ----------------------------
+    `wrap_model_call` 在模型**回答之前**执行，此时 Checkpoint 里
+    只有 user 消息，索引进去的轮次 `assistant_content` 是空的。
+    结果库里永远只有问题、没有答案，检索命不中答案 —— 实测踩过。
+
+    `after_model` 在回答之后执行，能拿到完整问答对。
+
+    为什么检索要放在索引之前（同一个模型调用内）
+    ------------------------------------------
+    若先索引当前轮，当前问题会立刻被自己检索到（距离 0、分数最高），
+    把真正的历史挤掉。先检索、后索引，检索的才是「此前」的历史。
+    """
 
     summarize = make_summarizer(model)
 
     @wrap_model_call
     def apply_context_manager(request, handler):
-        """压缩（仅超阈值时）+ 召回 + 组装 system（**不改 Checkpoint**）。"""
+        """检索历史 + 压缩 + 组装 system（**不改 Checkpoint**）。"""
         source_messages = request.state.get("messages") or request.messages
         thread_id = _thread_id_of(request)
 
@@ -478,6 +497,7 @@ def _build_apply_context_manager(model):
             memory_store,
             thread_id=thread_id,
             summarize=use_summarize,
+            cold_store=cold_store,
         )
         return handler(
             request.override(
@@ -485,6 +505,24 @@ def _build_apply_context_manager(model):
                 system_message=SystemMessage(content=prepared["system"]),
             )
         )
+
+    @after_model
+    def index_completed_turn(state, runtime):
+        """模型回答后，把完整问答对索引进冷存储，供后续轮次检索。"""
+        if cold_store is None:
+            return None
+        try:
+            msgs = state.get("messages", [])
+            info = getattr(runtime, "execution_info", None)
+            tid = getattr(info, "thread_id", None) if info else None
+            if tid and msgs:
+                cold_store.index_turns(str(tid), list(msgs))
+        except Exception:
+            # 索引失败不应影响对话
+            pass
+        return None
+
+    return [apply_context_manager, index_completed_turn]
 
     return apply_context_manager
 
@@ -677,6 +715,19 @@ def main() -> None:
     session_id = input("请输入 session_id：")
     memory_tools = create_memory_tools()
 
+    # 冷存储：对话历史的可检索副本（父子块 + 向量 + 重排）。
+    # 独立 db 文件，与 Checkpoint / memories 分开，互不影响。
+    from cold_store import ColdStore
+
+    cold_store = ColdStore("cold.db")
+    _health = cold_store.health()
+    print(
+        f"[冷存储] 语义检索={_health['semantic']} "
+        f"重排={_health['rerank']} 维度={_health['dim']}"
+    )
+    if not _health["semantic"]:
+        print(f"[冷存储] 向量不可用，已降级为关键词检索：{_health['last_error']}")
+
     agent = create_agent(
         model=model,
         tools=[
@@ -685,7 +736,7 @@ def main() -> None:
             *memory_tools,
         ],
         middleware=[
-            _build_apply_context_manager(model),
+            *_build_apply_context_manager(model, cold_store=cold_store),
             ToolErrorMiddleware(on_error=on_tool_error),
         ],
         checkpointer=checkpointer,

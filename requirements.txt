@@ -24,3 +24,16 @@ langgraph-checkpoint-sqlite==3.1.1
 
 # Loads DEEPSEEK_API_KEY from .env
 python-dotenv==1.2.4
+
+# Local embeddings and cross-encoder reranking (cold_store.py).
+# fastembed runs ONNX models via onnxruntime; it does NOT need torch.
+# Without these the vector path silently degrades to keyword search.
+fastembed==0.9.0
+
+# Vector index inside SQLite (vec0 virtual table).
+sqlite-vec==0.1.9
+
+# Model cache lives in .models/ (see cold_store.DEFAULT_CACHE_DIR), NOT %TEMP%:
+# this machine cannot reach huggingface.co, so a wiped cache cannot be
+# re-downloaded and vector search would stay broken.
+

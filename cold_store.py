@@ -23,11 +23,22 @@ Checkpoint 里的消息是 msgpack BLOB，SQL 无法按内容查询：
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from typing import Any
 
 import numpy as np
+
+# 模型缓存目录：**必须在项目内，不能放 %TEMP%**。
+#
+# 为什么：本机 HuggingFace 连不上（huggingface.co 与 hf-mirror.com 均超时）。
+# 模型一旦被清掉就**无法重新下载**，向量化会永久不可用。
+# 而 fastembed 默认缓存到 %TEMP%/fastembed_cache，任何磁盘清理都可能删掉它。
+#
+# 实测：模型共约 1.2GB（embedding 95MB + reranker 1129MB）。
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CACHE_DIR = os.path.join(_PROJECT_ROOT, ".models", "fastembed_cache")
 
 # 相关 / 无关查询的向量距离阈值（bge-small-zh-v1.5 实测）。
 #
@@ -223,6 +234,7 @@ class ColdStore:
         top_k: int = DEFAULT_TOP_K,
         enable_rerank: bool = True,
         min_rerank_score: float = MIN_RERANK_SCORE,
+        cache_dir: str | None = None,
     ):
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._lock = threading.RLock()
@@ -236,6 +248,11 @@ class ColdStore:
         self._model_name = model_name
         self._reranker_name = reranker_name
         self._enable_rerank = enable_rerank
+        # 模型缓存目录：默认项目内 .models/，不落 %TEMP%
+        self._cache_dir = cache_dir or DEFAULT_CACHE_DIR
+        os.makedirs(self._cache_dir, exist_ok=True)
+        # 最近一次降级原因，便于排查「向量化为什么不可用」
+        self.last_error = ""
         self._ensure_schema()
 
     # ---------- schema ----------
@@ -318,7 +335,10 @@ class ColdStore:
         if self._model is None:
             from fastembed import TextEmbedding
 
-            self._model = TextEmbedding(model_name=self._model_name)
+            self._model = TextEmbedding(
+                model_name=self._model_name,
+                cache_dir=str(self._cache_dir),
+            )
         return self._model
 
     def _embedding_dim(self) -> int:
@@ -327,8 +347,10 @@ class ColdStore:
         try:
             vec = next(iter(self._get_model().embed(["dim probe"])))
             self._dim = len(vec)
-        except Exception:
+        except Exception as exc:
+            # 不静默：记录原因，便于排查「向量化为什么不可用」
             self._dim = 0
+            self.last_error = f"embedding 不可用: {type(exc).__name__}: {exc}"
         return self._dim
 
     def _embed(self, texts: list[str]) -> list[np.ndarray]:
@@ -345,11 +367,29 @@ class ColdStore:
             try:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-                self._reranker = TextCrossEncoder(model_name=self._reranker_name)
-            except Exception:
+                self._reranker = TextCrossEncoder(
+                    model_name=self._reranker_name,
+                    cache_dir=str(self._cache_dir),
+                )
+            except Exception as exc:
+                # 不静默：记录原因
                 self._enable_rerank = False
+                self.last_error = (
+                    f"reranker 不可用: {type(exc).__name__}: {exc}"
+                )
                 return None
         return self._reranker
+
+    def health(self) -> dict:
+        """返回各能力的真实状态与降级原因，便于排查。"""
+        return {
+            "vec_extension": self._vec_ok,
+            "semantic": self.semantic_available,
+            "rerank": self.rerank_available,
+            "dim": self._dim,
+            "cache_dir": str(self._cache_dir),
+            "last_error": self.last_error,
+        }
 
     @property
     def rerank_available(self) -> bool:
@@ -362,13 +402,18 @@ class ColdStore:
 
     # ---------- 写入 ----------
     def index_turns(self, thread_id: str, messages: list[Any]) -> int:
-        """按「轮」建立父子块索引，返回新增轮数。
+        """按「轮」建立父子块索引，返回新增/更新的轮数。
 
         父块 = 一整轮问答；子块 = 轮内的一句话。
-        用 (thread_id, turn_index) 去重，重复调用不会重复索引。
+
+        **必须支持更新未完成的轮**：中间件在「模型回答之前」就会索引，
+        此时该轮只有 user 消息、没有 assistant 回复。若按 turn_index
+        简单去重，下一轮再索引时这一轮会被跳过，导致**答案永远进不了库**，
+        检索只能命中问题、命不中答案 —— 实测踩过。
+
+        所以：已存在但 assistant_content 为空的轮，允许补全。
         """
         from chunking import build_turn
-        from context_manager import message_content, message_role
 
         turns = _split_messages_into_turns(messages)
         if not turns:
@@ -376,19 +421,48 @@ class ColdStore:
 
         with self._lock:
             existing = {
-                r[0] for r in self.conn.execute(
-                    "SELECT turn_index FROM turns WHERE thread_id = ?",
+                r[0]: (r[1] or "")
+                for r in self.conn.execute(
+                    "SELECT turn_index, assistant_content FROM turns "
+                    "WHERE thread_id = ?",
                     (thread_id,),
                 )
             }
 
-            new_ids: list[int] = []
+            changed = 0
             for idx, (user_text, asst_text) in enumerate(turns):
-                if idx in existing:
-                    continue
                 # 整轮几乎没有信息量时跳过
                 if is_low_info(user_text) and is_low_info(asst_text):
                     continue
+
+                if idx in existing:
+                    # 已存在：只有当此前缺答案、现在有答案时才补全
+                    old_asst = existing[idx]
+                    if old_asst.strip() or not asst_text.strip():
+                        continue
+                    self.conn.execute(
+                        "UPDATE turns SET assistant_content = ? WHERE "
+                        "thread_id = ? AND turn_index = ?",
+                        (asst_text, thread_id, idx),
+                    )
+                    turn_id = self.conn.execute(
+                        "SELECT id FROM turns WHERE thread_id = ? AND turn_index = ?",
+                        (thread_id, idx),
+                    ).fetchone()[0]
+                    # 清掉旧子块（只有问题），按完整问答重建
+                    old_child_ids = [
+                        r[0] for r in self.conn.execute(
+                            "SELECT id FROM children WHERE turn_id = ?", (turn_id,))
+                    ]
+                    for cid in old_child_ids:
+                        self.conn.execute(
+                            "DELETE FROM vec_children WHERE rowid = ?", (cid,))
+                    self.conn.execute(
+                        "DELETE FROM children WHERE turn_id = ?", (turn_id,))
+                    self._insert_children(turn_id, idx, user_text, asst_text)
+                    changed += 1
+                    continue
+
                 cur = self.conn.execute(
                     "INSERT OR IGNORE INTO turns "
                     "(thread_id, turn_index, user_content, assistant_content) "
@@ -398,43 +472,46 @@ class ColdStore:
                 if not cur.rowcount:
                     continue
                 turn_id = cur.lastrowid
-                new_ids.append(turn_id)
-
-                # 子块
-                turn = build_turn(idx, user_text, asst_text)
-                child_rows: list[tuple[int, str, str, int, int]] = []
-                for c in turn.children:
-                    if is_low_info(c.text):
-                        continue
-                    child_rows.append((turn_id, c.field, c.text, c.start, c.end))
-                    self.conn.execute(
-                        "INSERT OR IGNORE INTO children "
-                        "(turn_id, field, content, start_pos, end_pos) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (turn_id, c.field, c.text, c.start, c.end),
-                    )
-
-                # 子块向量
-                if self._vec_ok and child_rows:
-                    try:
-                        vecs = self._embed([r[2] for r in child_rows])
-                        ids = [
-                            row[0] for row in self.conn.execute(
-                                "SELECT id FROM children WHERE turn_id = ? "
-                                "ORDER BY id", (turn_id,)
-                            )
-                        ]
-                        for cid, vec in zip(ids, vecs):
-                            self.conn.execute(
-                                "INSERT INTO vec_children(rowid, embedding) "
-                                "VALUES (?, ?)",
-                                (cid, vec.tobytes()),
-                            )
-                    except Exception:
-                        self._vec_ok = False
+                self._insert_children(turn_id, idx, user_text, asst_text)
+                changed += 1
 
             self.conn.commit()
-            return len(new_ids)
+            return changed
+
+    def _insert_children(self, turn_id: int, idx: int,
+                         user_text: str, asst_text: str) -> None:
+        """为某一轮插入子块及其向量。"""
+        from chunking import build_turn
+
+        turn = build_turn(idx, user_text, asst_text)
+        child_rows: list[tuple[int, str, str, int, int]] = []
+        for c in turn.children:
+            if is_low_info(c.text):
+                continue
+            child_rows.append((turn_id, c.field, c.text, c.start, c.end))
+            self.conn.execute(
+                "INSERT OR IGNORE INTO children "
+                "(turn_id, field, content, start_pos, end_pos) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (turn_id, c.field, c.text, c.start, c.end),
+            )
+
+        if self._vec_ok and child_rows:
+            try:
+                vecs = self._embed([r[2] for r in child_rows])
+                ids = [
+                    row[0] for row in self.conn.execute(
+                        "SELECT id FROM children WHERE turn_id = ? ORDER BY id",
+                        (turn_id,))
+                ]
+                for cid, vec in zip(ids, vecs):
+                    self.conn.execute(
+                        "INSERT INTO vec_children(rowid, embedding) VALUES (?, ?)",
+                        (cid, vec.tobytes()),
+                    )
+            except Exception as exc:
+                self.last_error = f"写向量失败: {type(exc).__name__}: {exc}"
+                self._vec_ok = False
 
     def index_messages(self, thread_id: str, messages: list[Any]) -> int:
         """把消息增量写入索引，返回新增条数。
