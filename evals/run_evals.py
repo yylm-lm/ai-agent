@@ -40,6 +40,7 @@ from cases import (  # noqa: E402
     RETRIEVAL_VAGUE_BUT_OK,
     RETRIEVAL_WEAK_CASES,
     INJECTION_CASES,
+    COMPRESSED_RECALL_CASES,
     TOOL_ERROR_CASES,
 )
 
@@ -84,7 +85,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/5] 召回（记忆该不该注入）")
+    print("\n[1/8] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -146,7 +147,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/5] 上下文裁剪（prune）")
+    print("\n[2/8] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -205,7 +206,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/5] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/8] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -255,7 +256,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/5] 上下文压缩")
+    print("\n[4/8] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -441,7 +442,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/6] 父子块检索")
+    print("\n[5/8] 父子块检索")
 
     import tempfile
 
@@ -619,7 +620,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/6] 分块与高亮")
+    print("\n[6/8] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -720,7 +721,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/7] 注入防护")
+    print("\n[7/8] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -787,6 +788,68 @@ def eval_injection(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+def eval_compressed_recall(r: Results) -> None:
+    """压缩后原文仍可取回。
+
+    压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
+    这条链路必须成立，否则「压缩」就等于「永久失明」。
+    """
+    print("\n[8/8] 压缩后仍可检索")
+
+    import tempfile
+
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from cold_store import ColdStore
+    from context_manager import ContextManager
+
+    TOPICS = [
+        "JVM 堆内存", "Redis 缓存", "MySQL 索引", "Kafka 消息", "Nginx 配置",
+        "Docker 镜像", "K8s 调度", "Spring 循环依赖", "MyBatis 缓存",
+        "gRPC 超时", "线程池参数", "GC 日志分析", "连接池泄漏", "CPU 飙高",
+        "磁盘 IO", "网络抖动", "分布式锁", "幂等设计", "限流算法", "灰度发布",
+    ]
+
+    def fake_summarizer(messages, previous=""):
+        return "摘要：" + " | ".join(str(m.content)[:20] for m in messages)
+
+    bad = 0
+    for total, keep, topic, note in COMPRESSED_RECALL_CASES:
+        st = ColdStore(os.path.join(tempfile.mkdtemp(), f"cr{total}{keep}.db"))
+        hist = []
+        for i in range(total):
+            t = TOPICS[i % len(TOPICS)]
+            hist.append(HumanMessage(f"第{i}轮：{t} 该怎么排查？"))
+            hist.append(AIMessage(f"第{i}轮回答：{t} 的排查要点是 A、B、C。"))
+        st.index_turns("t", hist)
+
+        cm = ContextManager(summarize_at_tokens=300,
+                            summarize_keep_turns=keep)
+        view = cm.build_view(hist, thread_id="t", summarize=fake_summarizer)
+
+        # 前提：确实发生了压缩，且该主题确实在窗口外
+        compressed = view["compressed"]
+        hot = " ".join(str(m.content) for m in view["messages"])
+        outside = topic not in hot
+
+        res = st.retrieve_turns("t", f"{topic} 怎么排查", top_k=2)
+        hit = any(topic in x["rendered"] for x in res)
+
+        if not compressed:
+            bad += 1
+            r.fail(f"{note}: 未触发压缩，无法验证")
+        elif not outside:
+            # 主题还在窗口里，这条样本没验证到「压缩后取回」
+            bad += 1
+            r.fail(f"{note}: {topic!r} 仍在热窗口内，样本无效")
+        elif not hit:
+            bad += 1
+            r.fail(f"{note}: {topic!r} 被压掉后检索不回来")
+    r.suite("压缩后原文仍可检索", bad == 0,
+            f"{len(COMPRESSED_RECALL_CASES)} 条样本")
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
@@ -800,6 +863,7 @@ def main() -> int:
     eval_retrieval(r)
     eval_chunking(r)
     eval_injection(r)
+    eval_compressed_recall(r)
 
     print()
     print("=" * 68)
