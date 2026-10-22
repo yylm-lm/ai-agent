@@ -162,9 +162,13 @@ def _split_messages_into_turns(
     """把消息序列切成 [(用户问题, 助手回答), ...]。
 
     规则：每轮 = 一条 user + 其后到下一条 user 之前的所有消息。
-    - 工具调用与中间 AI 消息都并入该轮的「回答」
     - 开头若没有 user（如系统消息后直接是 AI），单独成一轮，user 为空
-    - 一轮里有多条 AI 消息时合并（用换行连接）
+    - 一轮里有多条 AI 文本时合并（用换行连接）
+
+    **只取 AI 的文本回复，忽略工具消息**。
+    实测教训：把 ToolMessage 也拼进「回答」会导致冷存储里出现
+    「不支持的运算符」这类工具返回，检索时可能命中这些垃圾内容。
+    工具调用链（AIMessage 无文本 + ToolMessage）属于过程，不是答案。
 
     已实测覆盖：标准问答 / 带工具链 / 连续助手消息 / 末轮无回答 / 开头无 user。
     """
@@ -192,13 +196,17 @@ def _split_messages_into_turns(
         asst_parts: list[str] = []
         for m in group:
             role = message_role(m)
+            # 工具消息不是回答，跳过
+            if role in ("tool", "function"):
+                continue
             text = message_content(m).strip()
             if not text:
                 continue
             if role in ("human", "user"):
                 user_parts.append(text)
-            else:
+            elif role in ("ai", "assistant"):
                 asst_parts.append(text)
+            # 其他角色（system 等）忽略
         out.append(("\n".join(user_parts), "\n".join(asst_parts)))
     return out
 
