@@ -35,6 +35,7 @@ from cases import (  # noqa: E402
     RETRIEVAL_CONFLICT_CASES,
     RETRIEVAL_HISTORY,
     RETRIEVAL_NEGATIVE,
+    RETRIEVAL_OVERLAP_CASES,
     RETRIEVAL_POSITIVE,
     RETRIEVAL_VAGUE_BUT_OK,
     RETRIEVAL_WEAK_CASES,
@@ -544,6 +545,35 @@ def eval_retrieval(r: Results) -> None:
             bad_field += 1
             r.fail(f"{query!r} 命中了 {field} 子块（应命中 assistant）")
     r.suite("命中落在答案子块", bad_field == 0, "3 条样本")
+
+    # --- 检索结果不与热窗口重复 ---
+    # 窗口里已有的轮次不应再出现在 Retrieved History 里。
+    # 实测踩过：同一轮在「热窗口」和「检索结果」各出现一次。
+    from context_manager import ContextManager
+
+    class _Empty:
+        def get(self, user_id, category=None):
+            return []
+
+    overlap_bad = 0
+    for total, keep, query, note in RETRIEVAL_OVERLAP_CASES:
+        st = ColdStore(os.path.join(tempfile.mkdtemp(), f"ov{total}{keep}.db"))
+        hist = []
+        for i in range(total):
+            hist.append(HumanMessage(f"第{i}轮：{query}问题"))
+            hist.append(AIMessage(f"第{i}轮回答：看 GC 日志。"))
+        st.index_turns("t", hist)
+
+        cm = ContextManager(keep_turns=keep)
+        out = cm.prepare(hist, "u", _Empty(), thread_id="t", cold_store=st)
+        hot = {str(m.content).strip() for m in out["messages"]
+               if m.type == "human"}
+        dup = [x for x in out["retrieved"] if x["user"].strip() in hot]
+        if dup:
+            overlap_bad += 1
+            r.fail(f"{note}: {len(dup)} 轮与热窗口重复")
+    r.suite("检索不与热窗口重复", overlap_bad == 0,
+            f"{len(RETRIEVAL_OVERLAP_CASES)} 条样本")
 
     # --- 模糊但相关不应无结果 ---
     vague_bad = 0

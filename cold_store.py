@@ -586,6 +586,7 @@ class ColdStore:
         thread_id: str,
         query: str,
         top_k: int | None = None,
+        exclude_user_prefixes: set[str] | None = None,
     ) -> list[dict]:
         """父子块检索：**用子块精准匹配，返回整轮父块 + 命中高亮**。
 
@@ -601,6 +602,11 @@ class ColdStore:
           而整轮直接做检索单元又会被长文本稀释。
           父子块把「检索粒度」和「返回粒度」解耦，两者各取所需。
 
+        Args:
+            exclude_user_prefixes: 需要排除的轮次（用用户问题的前缀标识）。
+                用于避免检索结果与热窗口重复 —— 窗口里已有的内容
+                再注入一次既浪费 token，也可能让模型困惑。
+
         Returns:
             [{"turn_id", "turn_index", "user", "assistant",
               "score", "highlights", "rendered"}, ...]
@@ -608,6 +614,10 @@ class ColdStore:
         from hybrid_retrieval import BM25, rrf_fuse
 
         k = top_k or self.top_k
+        exclude_prefixes = {
+            (p or "").strip() for p in (exclude_user_prefixes or set())
+            if (p or "").strip()
+        }
 
         with self._lock:
             rows = self.conn.execute(
@@ -754,6 +764,25 @@ class ColdStore:
                 best_by_turn[tid] = c
 
         candidates = sorted(best_by_turn.values(), key=lambda c: -c["score"])
+
+        # 排除热窗口里已有的轮次（按用户问题前缀匹配）。
+        # 窗口里已有的内容再注入一次既浪费 token，也可能让模型困惑。
+        #
+        # 注意：调用方传进来的可能已经是截断后的前缀，长度不一定相同，
+        # 所以用「双向 startswith」判断，不能直接切片后比对
+        # （实测踩过：按最短长度再截一次，两边长度不一致就匹配不上）。
+        if exclude_prefixes:
+            def _is_hot(user_text: str) -> bool:
+                u = (user_text or "").strip()
+                if not u:
+                    return False
+                for p in exclude_prefixes:
+                    if u.startswith(p) or p.startswith(u[:len(p)]):
+                        return True
+                return False
+
+            candidates = [c for c in candidates
+                          if not _is_hot(c["meta"]["user"])]
 
         # 低置信过滤：分数低于阈值的轮次不返回。
         # 没有这一步的话，无关查询会带回「分数 -3.76 的勉强结果」，

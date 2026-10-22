@@ -70,6 +70,12 @@ SUMMARIZE_AT_TOKENS = int(CONTEXT_WINDOW_TOKENS * SUMMARIZE_AT_RATIO)
 # 最近几轮通常和当前问题最相关，逐字保留比摘要更可靠。
 SUMMARIZE_KEEP_TURNS = 6
 
+# HOT_MATCH_PREFIX_LEN：判断「某轮是否已在热窗口里」时，比对用户问题的前 N 个字符。
+#
+# 为什么用前缀而不是完整文本：热窗口里的消息与冷存储里的原文可能
+# 有细微差异（换行、空白），前缀比对更稳。20 字符足够区分不同问题。
+HOT_MATCH_PREFIX_LEN = 20
+
 
 def message_role(message: Any) -> str:
     if isinstance(message, dict):
@@ -488,12 +494,26 @@ class ContextManager:
         memories = self.recall(user_id, query, store)
 
         # 冷存储检索：从历史原文里取回相关轮次。
-        # 失败不影响主流程（降级为不注入历史）。
+        #
+        # **必须排除热窗口里已有的内容**，否则同一轮会在两处出现：
+        #   热窗口：   [human] MySQL 索引用什么结构 / [ai] B+ 树结构
+        #   Retrieved History: 【用户】MySQL 索引用什么结构 ...
+        # 浪费 token，也可能让模型困惑。实测踩过。
+        #
+        # 排除方式：把热窗口里的用户问题文本传给检索，按文本匹配跳过。
+        # 不用 turn_index 是因为 prepare() 拿不到「视图从第几轮开始」。
         retrieved: list[dict] = []
         if cold_store is not None and thread_id and query:
             try:
+                hot_texts = {
+                    str(message_content(m)).strip()[:HOT_MATCH_PREFIX_LEN]
+                    for m in view_messages
+                    if is_user_message(m) and str(message_content(m)).strip()
+                }
                 retrieved = cold_store.retrieve_turns(
-                    thread_id, query, top_k=retrieve_top_k)
+                    thread_id, query, top_k=retrieve_top_k,
+                    exclude_user_prefixes=hot_texts,
+                )
             except Exception:
                 retrieved = []
 
