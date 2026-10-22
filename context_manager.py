@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from langchain_core.messages import AIMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
 
@@ -93,6 +94,49 @@ SUMMARIZE_KEEP_TURNS = 6
 # 有细微差异（换行、空白），前缀比对更稳。20 字符足够区分不同问题。
 HOT_MATCH_PREFIX_LEN = 20
 
+# ---------------------------------------------------------------------------
+# 热窗口的 token 预算（见 ContextManager.build_budgeted_view）
+#
+# 原则：**从最新往回填，按 token 算，不是按轮次**。
+#
+# 为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
+# 也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁，
+# 结果要么浪费预算、要么突然砍掉大量内容。
+# ---------------------------------------------------------------------------
+
+# HOT_WINDOW_TOKENS：热窗口的 token 预算。
+#
+# 取值理由：默认不裁剪时 100 轮累计要发 2,475,000 tokens（见 7.2），
+# 而模型窗口是 1,048,576。这里给热窗口留一个**远小于窗口**的预算，
+# 让「近期原文」保持可控，更早的靠冷存储检索与滚动状态补。
+#
+# 32,768 大致相当于 60~100 轮普通对话，足够覆盖「正在做的事」。
+HOT_WINDOW_TOKENS = 32_768
+
+# 消息类型的预算权重。**数字越大，越先被保留**。
+#
+# 依据实测（单条 token 数与信息密度）：
+#   工具长输出  655 tokens，但对理解任务价值最低
+#   用户问题     19 tokens，但信息密度最高
+#
+# 权重用于计算「有效成本」：有效成本 = tokens / weight。
+# 权重高 → 有效成本低 → 更容易被保留。
+MESSAGE_TYPE_WEIGHTS = {
+    "human": 3.0,      # 用户问题：最重要
+    "user": 3.0,
+    "ai": 1.5,         # 助手回答：次之
+    "assistant": 1.5,
+    "tool": 0.5,       # 工具输出：最占地方、价值最低
+    "function": 0.5,
+}
+DEFAULT_MESSAGE_WEIGHT = 1.0
+
+# 单条消息占预算的上限比例。
+#
+# 如果没有这个上限，一条超长工具输出（或超长回答）就能独占整个预算，
+# 把前面所有轮次挤掉。这是第 2 条原则「单轮超预算时做片段选择」的落点。
+MAX_SINGLE_MESSAGE_RATIO = 0.25
+
 
 def _sanitize(text: str) -> str:
     """剥离不可信内容里伪造的边界标记，防止「提前闭合」逃逸。
@@ -157,6 +201,7 @@ class ContextManager:
         summarize_at_tokens: int = SUMMARIZE_AT_TOKENS,
         summarize_keep_turns: int = SUMMARIZE_KEEP_TURNS,
         context_window_tokens: int = CONTEXT_WINDOW_TOKENS,
+        hot_window_tokens: int = HOT_WINDOW_TOKENS,
     ):
         # keep_last 仅作兼容旧调用：按「约每轮 4 条」粗算轮次
         if keep_last is not None:
@@ -167,6 +212,7 @@ class ContextManager:
         self.summarize_at_tokens = summarize_at_tokens
         self.summarize_keep_turns = summarize_keep_turns
         self.context_window_tokens = context_window_tokens
+        self.hot_window_tokens = hot_window_tokens
         # 摘要缓存：{thread_id: {"covered": tuple[消息id], "text": str}}
         # 记录「这段摘要已经覆盖到哪条消息」，用于增量更新。
         self._summary_cache: dict[str, dict[str, Any]] = {}
@@ -221,6 +267,156 @@ class ContextManager:
 
         start = user_indexes[-turns]
         return list(messages[start:])
+
+    # ---------- token 预算热窗口 ----------
+    @staticmethod
+    def _message_weight(message: Any) -> float:
+        """按消息类型取预算权重（越大越优先保留）。"""
+        return MESSAGE_TYPE_WEIGHTS.get(
+            message_role(message), DEFAULT_MESSAGE_WEIGHT)
+
+    @staticmethod
+    def _truncate_to_tokens(text: str, max_tokens: int) -> str:
+        """把单条消息的文本截到大约 max_tokens。
+
+        **片段选择**：单条消息超预算时，保留开头（通常是结论/上下文），
+        并明确标注被截断，避免模型以为内容就这么多。
+        """
+        if max_tokens <= 0:
+            return ""
+        current = count_tokens_approximately(
+            [AIMessage(content=text)])
+        if current <= max_tokens:
+            return text
+
+        # 按比例估算需要的字符数，再留一点余量
+        ratio = max_tokens / max(current, 1)
+        keep_chars = max(1, int(len(text) * ratio * 0.95))
+        head = text[:keep_chars]
+        return f"{head}\n[…已截断，原长 {len(text)} 字符；完整内容在冷存储中]"
+
+    def build_budgeted_view(
+        self,
+        messages: list[Any],
+        budget: int | None = None,
+        max_single_ratio: float = MAX_SINGLE_MESSAGE_RATIO,
+    ) -> dict[str, Any]:
+        """按 **token 预算**生成热窗口：从最新往回填。
+
+        四条原则的落点：
+
+        1. **按 token 预算，从最新往回填**
+           不是「保留最近 N 轮」，而是从最后往前累加，直到预算用完。
+
+        2. **单条超预算时做片段选择**
+           单条消息超过 `budget * max_single_ratio` 时截断它，
+           并标注「已截断，完整内容在冷存储」。不丢弃整条——
+           丢弃会让模型以为这件事没发生过。
+
+        3. **窗口里常驻滚动状态**
+           由 `prepare()` 注入 `## Rolling State`（见 13.12）。本方法只管消息。
+
+        4. **按消息类型分配预算权重**
+           实现方式是**两轮填充**，而不是「成本折扣」：
+
+             第一轮：按权重从高到低，为每类消息预留配额。
+             第二轮：在两轮配额内从最新往回填。
+
+           为什么不能用「有效成本 = tokens / weight」：
+           实测踩过——那样会让工具消息的成本被压到 1/2，
+           结果 40 条消息都没超预算、一条都没裁掉；
+           同时早期的用户问题一旦遇到预算用完就被 `break` 丢弃，
+           反而是最该保留的被牺牲了。
+
+           权重语义应该是**保留优先级**：高权重消息先占用预算，
+           低权重消息只能吃剩下的。
+
+        Returns:
+            {"messages", "used_tokens", "budget", "dropped", "truncated"}
+        """
+        total_budget = self.hot_window_tokens if budget is None else budget
+        if not messages:
+            return {"messages": [], "used_tokens": 0,
+                    "budget": total_budget, "dropped": 0, "truncated": 0}
+
+        per_msg_cap = max(1, int(total_budget * max_single_ratio))
+
+        # --- 先把消息按权重分档（权重高 = 优先保留）---
+        # 保留原始下标，最后按顺序还原
+        weighted: list[tuple[int, Any, float]] = [
+            (i, m, self._message_weight(m)) for i, m in enumerate(messages)
+        ]
+        weights_sorted = sorted({w for _, _, w in weighted}, reverse=True)
+
+        selected: dict[int, Any] = {}
+        truncated = 0
+        remaining = total_budget
+
+        # --- 第一轮：高权重优先，各自最多用到「自己的配额」---
+        # 配额按权重比例分配：权重 3.0 的类先拿，权重 0.5 的最后拿。
+        total_weight = sum(w for _, _, w in weighted) or 1.0
+        for w in weights_sorted:
+            group = [(i, m) for i, m, gw in weighted if gw == w]
+            share = total_budget * (w * len(group) / total_weight)
+            share = max(share, per_msg_cap)  # 每类至少能放一条
+            used_here = 0.0
+
+            for i, m in reversed(group):
+                if used_here + count_tokens_approximately([m]) > share:
+                    # 这类配额用完，跳过（留给下一轮兜底）
+                    continue
+                # 单条超硬上限 -> 片段选择
+                text = message_content(m)
+                raw = count_tokens_approximately([m])
+                if raw > per_msg_cap and isinstance(text, str) and text.strip():
+                    clipped = self._truncate_to_tokens(text, per_msg_cap)
+                    m = self._clone_with_content(m, clipped)
+                    truncated += 1
+                selected[i] = m
+                cost = count_tokens_approximately([m])
+                used_here += cost
+                remaining -= cost
+
+        # --- 第二轮：剩余预算从最新往回填，任何类型都可以用 ---
+        for i in range(len(messages) - 1, -1, -1):
+            if i in selected:
+                continue
+            if remaining <= 0:
+                break
+            m = messages[i]
+            text = message_content(m)
+            raw = count_tokens_approximately([m])
+            if raw > remaining and raw > per_msg_cap and isinstance(text, str):
+                clipped = self._truncate_to_tokens(text, min(per_msg_cap,
+                                                             remaining))
+                m = self._clone_with_content(m, clipped)
+                truncated += 1
+                raw = count_tokens_approximately([m])
+            if raw > remaining and remaining < per_msg_cap:
+                break
+            selected[i] = m
+            remaining -= raw
+
+        kept = [selected[i] for i in sorted(selected)]
+        used = total_budget - remaining
+        return {
+            "messages": kept,
+            "used_tokens": int(used),
+            "budget": total_budget,
+            "dropped": len(messages) - len(kept),
+            "truncated": truncated,
+        }
+
+    @staticmethod
+    def _clone_with_content(message: Any, content: str) -> Any:
+        """复制一条消息，只替换内容（保留角色等元信息）。"""
+        try:
+            extra = {}
+            if getattr(message, "tool_call_id", None):
+                extra["tool_call_id"] = message.tool_call_id
+            return type(message)(content=content, **extra)
+        except Exception:
+            return AIMessage(content=content)
 
     @staticmethod
     def tokenize(text: str) -> set[str]:
@@ -552,11 +748,24 @@ class ContextManager:
         """
         query = latest_user_query(messages)
         view = self.build_view(messages, thread_id=thread_id, summarize=summarize)
-        # 若显式设置了 keep_turns（默认 None = 不裁剪），在视图上再套一层硬裁剪。
-        # 这样 prepare() 与 prune() 对 keep_turns 的语义保持一致。
         view_messages = view["messages"]
+
+        # 热窗口：两套模式，互斥。
+        #
+        #   keep_turns 不为 None -> 按轮次硬裁剪（旧行为，保留兼容）
+        #   keep_turns 为 None   -> 按 token 预算（新默认）
+        #
+        # 为什么默认改成 token 预算：一轮里可能塞了 2600 字符的工具输出
+        # （655 tokens），也可能只有一句「好的」（8 tokens）。
+        # 按轮次裁剪对两者一视同仁，结果要么浪费预算、要么突然砍掉大量内容。
+        budget_info: dict[str, Any] = {}
         if self.keep_turns is not None:
             view_messages = self.prune(view_messages, keep_turns=self.keep_turns)
+        elif self.hot_window_tokens > 0:
+            budget_info = self.build_budgeted_view(
+                view_messages, budget=self.hot_window_tokens)
+            view_messages = budget_info["messages"]
+
         memories = self.recall(user_id, query, store)
 
         # 冷存储检索：从历史原文里取回相关轮次。
@@ -609,4 +818,5 @@ class ContextManager:
             "summary": view["summary"],
             "compressed": view["compressed"],
             "rolling_state": rolling,
+            "hot_window": budget_info,
         }

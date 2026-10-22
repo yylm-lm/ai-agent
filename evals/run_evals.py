@@ -42,6 +42,7 @@ from cases import (  # noqa: E402
     INJECTION_CASES,
     COMPRESSED_RECALL_CASES,
     ROLLING_STATE_ERROR_CASES,
+    HOT_WINDOW_CASES,
     TOOL_ERROR_CASES,
 )
 
@@ -86,7 +87,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/9] 召回（记忆该不该注入）")
+    print("\n[1/10] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -148,7 +149,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/9] 上下文裁剪（prune）")
+    print("\n[2/10] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -207,7 +208,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/9] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/10] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -257,7 +258,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/9] 上下文压缩")
+    print("\n[4/10] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -443,7 +444,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/9] 父子块检索")
+    print("\n[5/10] 父子块检索")
 
     import tempfile
 
@@ -621,7 +622,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/9] 分块与高亮")
+    print("\n[6/10] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -722,7 +723,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/9] 注入防护")
+    print("\n[7/10] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -795,7 +796,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/9] 压缩后仍可检索")
+    print("\n[8/10] 压缩后仍可检索")
 
     import tempfile
 
@@ -857,7 +858,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/9] 滚动状态")
+    print("\n[9/10] 滚动状态")
 
     import tempfile
 
@@ -995,6 +996,138 @@ def eval_rolling_state(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+def eval_hot_window(r: Results) -> None:
+    """热窗口的 token 预算（四条原则，见 ARCHITECTURE.md 7.4）。
+
+    为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
+    也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
+    """
+    print("\n[10/10] 热窗口 token 预算")
+
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    from context_manager import (
+        HOT_WINDOW_TOKENS, MAX_SINGLE_MESSAGE_RATIO, ContextManager,
+    )
+
+    class _Empty:
+        def get(self, user_id, category=None):
+            return []
+
+    # --- ① 按 token 预算从最新往回填 ---
+    bad_budget = 0
+    for budget, turns, note in HOT_WINDOW_CASES:
+        cm = ContextManager(hot_window_tokens=budget)
+        msgs = []
+        for i in range(turns):
+            msgs.append(HumanMessage(f"帮我改模块 {i} 的 auth 逻辑和 token 过期"))
+            msgs.append(AIMessage(
+                f"## 第 {i} 轮分析\n\n" + "需要检查文件与依赖关系。" * 30))
+            msgs.append(ToolMessage(
+                f"file {i}:\n" + "  const x = 1;\n" * 100,
+                tool_call_id=f"t{i}"))
+            msgs.append(AIMessage(
+                f"## 第 {i} 轮修改\n\n" + "改成 24h，注意时区。" * 20))
+            msgs.append(AIMessage("已完成。"))
+
+        total = count_tokens_approximately(msgs)
+        out = cm.prepare(msgs, "u", _Empty(), thread_id=f"hw{budget}")
+        hw = out["hot_window"]
+
+        if total <= budget:
+            bad_budget += 1
+            r.fail(f"{note}: 数据没超预算（{total} <= {budget}），样本无效")
+            continue
+        if hw["dropped"] <= 0:
+            bad_budget += 1
+            r.fail(f"{note}: 超预算但没裁剪")
+            continue
+        if hw["used_tokens"] > hw["budget"]:
+            bad_budget += 1
+            r.fail(f"{note}: 用量超预算 "
+                   f"{hw['used_tokens']} > {hw['budget']}")
+        # 最新一条必须保留，否则模型看不到当前问题
+        if out["messages"] and str(out["messages"][-1].content) != str(
+                msgs[-1].content):
+            bad_budget += 1
+            r.fail(f"{note}: 最新消息被裁掉")
+    r.suite("按 token 预算裁剪", bad_budget == 0,
+            f"{len(HOT_WINDOW_CASES)} 条样本")
+
+    # --- ② 单条超预算时做片段选择（截断而非丢弃）---
+    cm2 = ContextManager(hot_window_tokens=2000)
+    huge = "超长工具输出内容。" * 3000
+    msgs2 = [
+        HumanMessage("看下这个文件"),
+        ToolMessage(huge, tool_call_id="big"),
+        AIMessage("看完了"),
+    ]
+    out2 = cm2.prepare(msgs2, "u", _Empty(), thread_id="trunc1")
+    hw2 = out2["hot_window"]
+    ok_trunc = (
+        hw2["truncated"] >= 1
+        and any(m.type == "tool" for m in out2["messages"])
+        and any("已截断" in str(m.content) for m in out2["messages"])
+    )
+    if not ok_trunc:
+        r.fail(f"单条超预算未正确截断：truncated={hw2['truncated']}")
+    r.suite("单条超预算片段选择", ok_trunc,
+            f"上限 {int(2000 * MAX_SINGLE_MESSAGE_RATIO)} tokens")
+
+    # --- ④ 按消息类型分配权重 ---
+    # 同样预算下，关键的早期用户问题应被保住。
+    cm3 = ContextManager(hot_window_tokens=1500)
+    msgs3 = [HumanMessage("关键需求：必须先改配置再改代码，不能颠倒")]
+    msgs3.append(AIMessage("好的，我记下了。"))
+    for i in range(30):
+        msgs3.append(ToolMessage("大量日志输出\n" * 40, tool_call_id=f"l{i}"))
+    msgs3.append(AIMessage("处理中"))
+    out3 = cm3.prepare(msgs3, "u", _Empty(), thread_id="weight1")
+    ok_weight = any("关键需求" in str(m.content) for m in out3["messages"])
+    if not ok_weight:
+        r.fail("关键用户问题被工具输出挤掉（权重未生效）")
+    r.suite("按类型分配权重", ok_weight)
+
+    # --- 未超预算时完整保留 ---
+    small = [HumanMessage("你好"), AIMessage("你好，需要什么帮助？")]
+    out4 = cm3.prepare(small, "u", _Empty(), thread_id="small1")
+    ok_small = (len(out4["messages"]) == 2
+                and out4["hot_window"]["dropped"] == 0)
+    if not ok_small:
+        r.fail(f"短对话被误裁：{len(out4['messages'])} 条")
+    r.suite("未超预算不裁剪", ok_small)
+
+    # --- ③ 滚动状态独立于窗口（窗口裁掉后仍在） ---
+    import tempfile as _tf
+
+    from rolling_state import RollingState, RollingStateStore, update_from_messages
+
+    db = os.path.join(_tf.mkdtemp(), "hw_r.db")
+    rs = RollingStateStore(db)
+    st = RollingState(thread_id="hw")
+    st.decisions.append({"text": "放弃方案A"})
+    st.focus = "改配置"
+    rs.save(st)
+
+    cm5 = ContextManager(hot_window_tokens=50)  # 极小预算
+    out5 = cm5.prepare([HumanMessage("继续")], "u", _Empty(),
+                       thread_id="hw", rolling_state_store=rs)
+    ok_resident = ("## Rolling State" in out5["system"]
+                   and "放弃方案A" in out5["system"])
+    if not ok_resident:
+        r.fail("窗口裁到很小后，滚动状态没保住")
+    r.suite("滚动状态独立于窗口", ok_resident)
+    rs.close()
+
+    # --- 常量与文档一致 ---
+    ok_const = HOT_WINDOW_TOKENS == 32768
+    if not ok_const:
+        r.fail(f"HOT_WINDOW_TOKENS 变了：{HOT_WINDOW_TOKENS}")
+    r.suite("默认预算 32768", ok_const, str(HOT_WINDOW_TOKENS))
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
@@ -1010,6 +1143,7 @@ def main() -> int:
     eval_injection(r)
     eval_compressed_recall(r)
     eval_rolling_state(r)
+    eval_hot_window(r)
 
     print()
     print("=" * 68)
