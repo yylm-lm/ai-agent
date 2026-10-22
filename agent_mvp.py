@@ -754,6 +754,113 @@ def create_memory_tools():
     ]
 
 
+def create_coding_tools():
+    """把文件与终端工具包装成 LangChain 工具。
+
+    工具集参照主流 coding agent（Claude Code 6 个核心 / Cline 6 个）：
+
+    | 工具 | 作用 |
+    |---|---|
+    | read_file | 读文件（带行号，可分段） |
+    | write_file | 创建或覆盖（覆盖前必须先读） |
+    | patch_file | old → new 精确替换（必须唯一） |
+    | list_files | 列目录 |
+    | search_files | 按正则搜内容 |
+    | run_command | 执行 shell 命令 |
+
+    **没有删除工具**（按用户要求）。注意 `run_command` 仍可执行 `rm`——
+    这是刻意的：不给专门的删除原语，但不为禁用删除而削掉 shell 能力。
+    """
+    from tools_fs import FileTools, PathError
+    from tools_shell import CommandError, ShellTools
+
+    fs = FileTools()
+    shell = ShellTools()
+
+    @tool
+    def read_file(path: str, offset: int = 1, limit: int = 2000) -> str:
+        """读取文件内容（带行号）。
+
+        path 相对项目根目录。大文件用 offset/limit 分段读，不要一次读完。
+        修改文件前**必须先读**，否则 patch_file 会拒绝。
+        """
+        try:
+            return fs.read_file(path, offset=offset, limit=limit)
+        except PathError as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def list_files(path: str = ".", depth: int = 1) -> str:
+        """列出目录内容。depth 控制递归层级（1=只看当前层，最大 3）。"""
+        try:
+            return fs.list_files(path, depth=depth)
+        except PathError as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def search_files(pattern: str, path: str = ".",
+                     include: str = "*") -> str:
+        """按正则表达式搜索文件内容，返回 文件:行号: 内容。
+
+        include 是文件名过滤，如 "*.py"。
+        找代码比逐个 read_file 快得多。
+        """
+        try:
+            return fs.search_files(pattern, path=path, include=include)
+        except (PathError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def write_file(path: str, content: str) -> str:
+        """创建新文件或**整体覆盖**已有文件。
+
+        覆盖已存在的文件前必须先 read_file，否则拒绝——
+        防止用旧认知覆盖掉别处的修改。
+
+        局部修改请用 patch_file，不要用本工具覆盖整个文件。
+        """
+        try:
+            return fs.write_file(path, content)
+        except (PathError, ValueError, OSError) as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def patch_file(path: str, old: str, new: str,
+                   replace_all: bool = False) -> str:
+        """精确替换：把文件里的 old 替换成 new。
+
+        三条硬性检查：
+        1. 修改前必须先 read_file 该文件
+        2. old 必须原样出现在文件里（空白、缩进要完全一致）
+        3. old 必须**只出现一次**；出现多次时报错，请提供更多上下文
+           让它唯一，或显式传 replace_all=True 全部替换
+
+        这是改代码的首选方式，比 write_file 覆盖整文件安全。
+        """
+        try:
+            return fs.patch_file(path, old, new, replace_all=replace_all)
+        except (PathError, ValueError, OSError) as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def run_command(command: str, timeout: int = 60, cwd: str = "") -> str:
+        """执行 shell 命令，返回 stdout / stderr / 退出码。
+
+        cwd 默认项目根目录（必须在工作区内）。
+        timeout 默认 60 秒，上限 300 秒；超时会终止整棵进程树。
+
+        典型用途：跑测试、装依赖、看 git 状态、执行脚本。
+        输出超过 8000 字符会被截断——大输出请用 grep/head 收窄。
+        """
+        try:
+            return shell.run_command(command, timeout=timeout, cwd=cwd)
+        except (CommandError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+
+    return [read_file, list_files, search_files,
+            write_file, patch_file, run_command]
+
+
 
 def main() -> None:
     from langgraph.checkpoint.sqlite import SqliteSaver
@@ -774,6 +881,7 @@ def main() -> None:
     user_id = input("请输入 user_id：")
     session_id = input("请输入 session_id：")
     memory_tools = create_memory_tools()
+    coding_tools = create_coding_tools()
 
     # 冷存储：对话历史的可检索副本（父子块 + 向量 + 重排）。
     # 独立 db 文件，与 Checkpoint / memories 分开，互不影响。
@@ -800,6 +908,7 @@ def main() -> None:
             *memory_tools,
             record_decision,
             write_todos,
+            *coding_tools,
         ],
         middleware=[
             *_build_apply_context_manager(

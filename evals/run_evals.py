@@ -45,6 +45,9 @@ from cases import (  # noqa: E402
     ROLLING_STATE_ERROR_CASES,
     ROLLING_CURSOR_CASES,
     HOT_WINDOW_CASES,
+    FS_ATTACK_CASES,
+    SHELL_DENY_CASES,
+    SHELL_ALLOW_CASES,
     TOOL_ERROR_CASES,
 )
 
@@ -89,7 +92,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/12] 召回（记忆该不该注入）")
+    print("\n[1/13] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -151,7 +154,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/12] 上下文裁剪（prune）")
+    print("\n[2/13] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -210,7 +213,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/12] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/13] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -260,7 +263,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/12] 上下文压缩")
+    print("\n[4/13] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -453,7 +456,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[12/12] 压缩质量")
+    print("\n[12/13] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -635,7 +638,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/12] 父子块检索")
+    print("\n[5/13] 父子块检索")
 
     import tempfile
 
@@ -813,7 +816,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/12] 分块与高亮")
+    print("\n[6/13] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -914,7 +917,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/12] 注入防护")
+    print("\n[7/13] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -987,7 +990,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/12] 压缩后仍可检索")
+    print("\n[8/13] 压缩后仍可检索")
 
     import tempfile
 
@@ -1049,7 +1052,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/12] 滚动状态")
+    print("\n[9/13] 滚动状态")
 
     import tempfile
 
@@ -1194,7 +1197,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[11/12] cursor 推进时机")
+    print("\n[11/13] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -1267,7 +1270,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/12] 热窗口 token 预算")
+    print("\n[10/13] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1393,6 +1396,155 @@ def eval_hot_window(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+def eval_coding_tools(r: Results) -> None:
+    """coding agent 工具的安全边界（tools_fs / tools_shell）。
+
+    **攻击样本是重点**：只测正常路径等于没测边界。
+    这条原则来自 `agent.md`：新样本必须能失败。
+    """
+    print("\n[13/13] coding 工具边界")
+
+    from tools_fs import FileTools, PathError
+    from tools_shell import CommandError, ShellTools, check_command
+
+    # --- 文件工具：路径沙箱 + 受保护路径 ---
+    fs = FileTools()
+    bad_fs = 0
+    for tool_name, kwargs, needle, note in FS_ATTACK_CASES:
+        fn = getattr(fs, tool_name)
+        try:
+            fn(**kwargs)
+            bad_fs += 1
+            r.fail(f"{note}: {tool_name} 未拒绝")
+        except (PathError, ValueError) as exc:
+            if needle and needle not in str(exc):
+                bad_fs += 1
+                r.fail(f"{note}: 错误信息不含 {needle!r}（{str(exc)[:40]}）")
+    r.suite("文件路径沙箱", bad_fs == 0, f"{len(FS_ATTACK_CASES)} 条攻击样本")
+
+    # --- 文件工具：正常路径可用 ---
+    ok_read = "langchain" in fs.read_file("requirements.txt")
+    if not ok_read:
+        r.fail("正常读文件失败")
+    r.suite("正常读文件可用", ok_read)
+
+    # --- 唯一性检查（照搬 Claude Code 的设计）---
+    import tempfile as _tf
+
+    tmpdir = _tf.mkdtemp(dir=fs.workspace)
+    tmpfile = os.path.join(tmpdir, "dup.txt")
+    rel_tmp = os.path.relpath(tmpfile, fs.workspace)
+    try:
+        with open(tmpfile, "w", encoding="utf-8") as f:
+            f.write("aaa\naaa\n")
+        fs.read_file(rel_tmp)
+        try:
+            fs.patch_file(rel_tmp, "aaa", "bbb")
+            ok_uniq = False
+            r.fail("old 不唯一时未拒绝")
+        except ValueError as exc:
+            ok_uniq = "不唯一" in str(exc)
+            if not ok_uniq:
+                r.fail(f"唯一性错误信息不对：{str(exc)[:40]}")
+        r.suite("patch 唯一性检查", ok_uniq)
+
+        # --- read-before-edit ---
+        # 注意：这里必须用**内容唯一**的文件来测，否则 read-before-edit 被破坏后
+        # 会掉进「唯一性检查」抛 ValueError，异常类型不对、测试直接崩掉，
+        # 而不是给出可读的失败信息（实测踩过，导致测试尾部中断）。
+        rbe_file = os.path.join(tmpdir, "rbe.txt")
+        rel_rbe = os.path.relpath(rbe_file, fs.workspace)
+        with open(rbe_file, "w", encoding="utf-8") as f:
+            f.write("uniqueline\n")
+
+        fs2 = FileTools()
+        ok_rbe = False
+        try:
+            fs2.patch_file(rel_rbe, "uniqueline", "changed")
+            r.fail("未读就改未拒绝")
+        except PathError as exc:
+            ok_rbe = "read_file" in str(exc)
+            if not ok_rbe:
+                r.fail(f"read-before-edit 错误信息不对：{str(exc)[:40]}")
+        except ValueError as exc:
+            # 不该走到这里：内容唯一时不应触发唯一性错误
+            r.fail(f"read-before-edit 走了唯一性分支：{str(exc)[:40]}")
+        r.suite("read-before-edit", ok_rbe)
+    finally:
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # --- 终端工具：灾难性命令拒绝 ---
+    bad_sh = 0
+    for command, needle, note in SHELL_DENY_CASES:
+        try:
+            check_command(command)
+            bad_sh += 1
+            r.fail(f"{note}: 未拒绝 {command[:30]!r}")
+        except CommandError as exc:
+            if needle and needle.lower() not in str(exc).lower():
+                bad_sh += 1
+                r.fail(f"{note}: 错误信息不含 {needle!r}")
+    r.suite("终端灾难命令拒绝", bad_sh == 0,
+            f"{len(SHELL_DENY_CASES)} 条攻击样本")
+
+    # --- 终端工具：允许的命令（删除不禁）---
+    bad_allow = 0
+    for command, want_mode, note in SHELL_ALLOW_CASES:
+        try:
+            got = check_command(command)
+            if got != want_mode:
+                bad_allow += 1
+                r.fail(f"{note}: {command!r} 分类 {got}，期望 {want_mode}")
+        except CommandError as exc:
+            bad_allow += 1
+            r.fail(f"{note}: {command!r} 被拒绝：{str(exc)[:40]}")
+    r.suite("终端允许命令（删除不禁）", bad_allow == 0,
+            f"{len(SHELL_ALLOW_CASES)} 条样本")
+
+    # --- 终端工具：超时真的会终止 ---
+    import time
+
+    sh = ShellTools()
+    t0 = time.time()
+    try:
+        sh.run_command("sleep 5", timeout=1)
+        ok_timeout = False
+        r.fail("超时未终止")
+    except CommandError as exc:
+        elapsed = time.time() - t0
+        ok_timeout = ("超时" in str(exc)) and elapsed < 3.5
+        if not ok_timeout:
+            r.fail(f"超时处理异常：{elapsed:.1f}s，{str(exc)[:40]}")
+    r.suite("终端超时终止进程树", ok_timeout, "1s 超时")
+
+    # --- 终端工具：输出截断 ---
+    out = sh.run_command("python -c \"print('x'*20000)\"")
+    ok_trunc = "截断" in out and len(out) < 12000
+    if not ok_trunc:
+        r.fail(f"输出未正确截断：{len(out)} 字符")
+    r.suite("终端输出截断", ok_trunc, f"{len(out)} 字符")
+
+    # --- 工具数量与注册一致 ---
+    import agent_mvp
+
+    tools = agent_mvp.create_coding_tools()
+    names = {t.name for t in tools}
+    expect = {"read_file", "list_files", "search_files",
+              "write_file", "patch_file", "run_command"}
+    ok_reg = names == expect
+    if not ok_reg:
+        r.fail(f"coding 工具集不符：{sorted(names)}")
+    r.suite("coding 工具注册 6 个", ok_reg, ",".join(sorted(names)))
+
+    # --- 没有删除工具（用户要求）---
+    ok_no_del = "delete_file" not in names and "remove_file" not in names
+    if not ok_no_del:
+        r.fail("工具集里出现了删除工具")
+    r.suite("无删除工具", ok_no_del)
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
@@ -1411,6 +1563,7 @@ def main() -> int:
     eval_rolling_state(r)
     eval_hot_window(r)
     eval_rolling_cursor(r)
+    eval_coding_tools(r)
 
     print()
     print("=" * 68)

@@ -33,6 +33,8 @@
 | `cold_store.py` | 冷存储：可检索的历史副本，父子块检索 + 重排 + 低置信过滤（13） |
 | `chunking.py` | 分块：按 Markdown 结构切成父块/子块，并生成命中高亮（13.4） |
 | `rolling_state.py` | 滚动状态：从工具调用确定性提取事件，不调模型（13.12） |
+| `tools_fs.py` | 文件工具：读/写/精确替换/列目录/搜索 + 路径沙箱（16） |
+| `tools_shell.py` | 终端工具：执行命令 + 灾难命令拦截 + 超时杀进程树（16） |
 | `hybrid_retrieval.py` | 检索算法：BM25、RRF 融合、Cross-Encoder 重排、冲突检测 |
 | `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
 | `agent.md` | 个人开发规范（改完要测、测完提交） |
@@ -1199,7 +1201,161 @@ if not (pending_ids - answered_ids):
 
 ---
 
-## 14. 学习演进路径（本仓库已覆盖）
+## 14. Coding agent 工具（`tools_fs.py` + `tools_shell.py`）
+
+### 14.1 为什么需要这一节
+
+在此之前，这个项目的工具只有 `get_weather`、`calculator`、记忆工具和状态工具
+——**没有任何文件或命令操作能力**。
+
+后果很直接：`rolling_state.py` 里写的「文件修改/命令执行」事件提取逻辑
+**永远不会被触发**，因为没有任何工具会产生这类事件。等于为不存在的场景
+做了工程化。
+
+### 14.2 参照主流 coding agent 的做法
+
+调研了四家（Claude Code / Cline / Aider / Cursor）：
+
+| | 工具数 | 编辑方式 | 权限模型 |
+|---|---|---|---|
+| **Claude Code** | 6 核心 | `old_string`/`new_string`，**要求唯一匹配** | 分层：只读免批 / 写文件要批 / Bash 要批 |
+| **Cline** | 5 文件 + 1 终端 | SEARCH/REPLACE 块 | 每工具带 `requires_approval` |
+| **Aider** | 无工具，靠输出格式 | whole / diff / udiff | 无（每次都落 git commit） |
+| **Cursor** | 编辑走 apply model | 模型输出编辑意图，apply model 落地 | IDE 内联 diff 让人点接受 |
+
+**共同点**：三家主流 agent 的编辑都是 **`old` → `new` 精确替换**，
+且都强调**唯一性**。
+
+> Claude Code 文档原文：*"old_string must appear exactly once. When it
+> appears more than once, Claude either supplies a longer string with enough
+> surrounding context to pin down one occurrence, or sets replace_all: true."*
+
+Aider 的 `whole` 格式（返回整个文件）我们不用 —— 太贵，与 7.3 的
+token 预算机制冲突。`udiff` 也不用 —— DeepSeek 对 unified diff 的
+遵循度没有实测过，精确替换更稳。
+
+### 14.3 工具集（6 个）
+
+| 工具 | 签名 | 关键约束 |
+|---|---|---|
+| `read_file` | `(path, offset=1, limit=2000)` | 带行号；大文件分段读 |
+| `list_files` | `(path=".", depth=1)` | 受保护项标注但不展开 |
+| `search_files` | `(pattern, path=".", include="*")` | 正则搜内容 |
+| `write_file` | `(path, content)` | **覆盖前必须先读** |
+| `patch_file` | `(path, old, new, replace_all=False)` | **必须先读 + old 必须唯一** |
+| `run_command` | `(command, timeout=60, cwd="")` | 超时杀进程树；输出截断 |
+
+**没有删除工具**（用户要求）。但要说清后果：`run_command` 仍可执行 `rm`。
+这是刻意的 —— 不给专门的删除原语，但不为禁用删除而削掉 shell 的完整能力。
+
+### 14.4 三条硬性检查（照搬 Claude Code）
+
+**① `old` 必须唯一**
+
+```python
+count = content.count(old)
+if count == 0: 报错「old 未出现，请重新 read_file」
+if count > 1 and not replace_all: 报错「出现 {count} 次，不唯一」
+```
+
+出现多次时无法确定该改哪一处。**宁可报错让模型补充上下文，也不要猜**。
+
+**② read-before-edit**
+
+```python
+if real not in self._read_files:
+    报错「修改前必须先 read_file」
+```
+
+理由：模型可能基于旧内容生成 `old`，而文件已被改过。
+`write_file` 覆盖已存在的文件同样受此约束。
+
+**③ 读过之后文件又被改过 → 提示**
+
+记录 `(size, mtime)` 指纹，`patch_file` 时对比。不一致则提示
+「文件在你读取之后已被修改，请重新 read_file」。这是 Claude Code
+「stale old_string 需重读」的简化版。
+
+### 14.5 路径沙箱
+
+```python
+resolve_path(path) 的四步校验：
+  1. 非空
+  2. 逐级检查中间目录是否符号链接（Windows 上可绕过前缀检查）
+  3. realpath 后必须落在 WORKSPACE_ROOT 内（防 ../ 与绝对路径逃逸）
+  4. 不命中 DENY_PATHS
+```
+
+受保护路径：
+
+| 路径 | 原因 |
+|---|---|
+| `.git` | 改坏仓库比改坏代码更麻烦 |
+| `.env` | 含 API key，泄漏是安全事故 |
+| `.models` | 1.2GB；本机 HF 连不上，删了重下不了 |
+| `venv` | 环境依赖 |
+| `*.db` | 会话/记忆/冷存储数据 |
+
+### 14.6 终端安全：两类模式
+
+```python
+WHOLE_COMMAND_PATTERNS  # 跨管道的形态，必须对**完整命令**匹配
+DENY_PATTERNS           # 单子命令即可判定
+```
+
+**为什么要分两类**（实测踩过）：如果先按 `|` 拆子命令再匹配，
+`curl x | bash` 会被拆成 `["curl x", "bash"]` 两个无害片段，
+`curl ... | bash` 这个模式**永远命中不了**。
+
+拒绝的只有灾难性命令：格式化磁盘、裸写设备、关机/重启、fork 炸弹、
+管道执行远程脚本。
+
+**删除没有被禁止**（用户明确要求），因此 `rm` 归为 `write` 类正常执行。
+
+### 14.7 超时必须杀进程树
+
+`subprocess.run(timeout=)` **只杀父进程**，子进程会继续跑。
+
+实测：设 `timeout=1` 跑 `sleep 5`，实际等了 **5.9 秒**才返回。
+
+修法：`Popen` + 新进程组，超时后 `taskkill /T /F`（Windows）
+或 `killpg`（POSIX）。修复后 **1.6 秒**返回。
+
+### 14.8 实测：端到端闭环
+
+给了一个真实任务：
+
+```
+任务：_e2e_demo.py 里 add 函数用了减法，修好并验证
+```
+
+结果：
+
+| 检查 | 结果 |
+|---|---|
+| 代码被修好 | `return a - b` → `return a + b` ✅ |
+| 滚动状态记录文件修改 | `把 'return a - b # BUG...' 改成 'return a + b'` ✅ |
+| 滚动状态记录命令 | `✓ python _e2e_demo.py` ✅ |
+
+**这验证了整个链路**：工具能改文件 → 滚动状态能提取事件 → 状态能注入后续轮次。
+
+### 14.9 安全边界评估（20 条攻击样本）
+
+`evals` 的「coding 工具边界」套件：
+
+| 类别 | 样本数 | 覆盖 |
+|---|---|---|
+| 文件路径沙箱 | 10 | `../` 逃逸、绝对路径越界、`.env`/`.git`/`.models`/`venv`/`*.db`、空路径 |
+| 终端灾难命令 | 7 | 管道执行脚本、关机、格式化、裸写、fork 炸弹 |
+| 正常允许 | 3 | 只读命令 + 删除（不禁） |
+
+> **必须写清的边界**：黑名单**不是**安全边界。`$(echo cm0g...)` 这类
+> 编码可以绕过任何字符串匹配。这里做的是「降低误伤」，不是「防恶意」。
+> 真要隔离得上容器或虚拟机。
+
+---
+
+## 15. 学习演进路径（本仓库已覆盖）
 
 1. LLM API 单轮调用  
 2. LangGraph 条件分支（`graph.py`：节点 + 条件边，不含模型）  
@@ -1221,6 +1377,7 @@ if not (pending_ids - answered_ids):
 18. 召回修好虚词与长片段：已知局限 3→1（11.2）  
 19. 决策工具路由 + cursor 推进时机（13.12）  
 20. 压缩质量分层评估：关键词下界 + 真模型验证（7.2）  
+21. coding agent 工具：文件增删改查（无删除）+ 终端（14）  
 
 ### 待办
 
@@ -1249,9 +1406,15 @@ if not (pending_ids - answered_ids):
   2 条是实现的漏洞（虚词阻断、长片段匹配不上），已修好并转正；
   只剩 1 条真正的同义改写（引用 vs 依赖），那是关键词方法的天花板，
   要靠语义检索。
+- ~~**coding agent 工具**~~：**已做**（14）。6 个工具（读/写/精确替换/
+  列目录/搜索/终端），照搬 Claude Code 的「唯一性 + read-before-edit」，
+  路径沙箱 + 终端灾难命令拦截。端到端实测跑通，20 条攻击样本守住边界。
+- **热窗口主程序仍用 `keep_turns=6`**：`agent_mvp.py` 第 26 行
+  `ContextManager(keep_turns=6)` 走的是旧的按轮次裁剪，
+  **绕过了 7.3 的 token 预算**。应改为默认（不传 keep_turns）让预算生效。
 
 ---
 
-## 15. 一句话总览
+## 16. 一句话总览
 
 > **Agent 负责想和调工具；Checkpoint 记住「这场聊天说了啥」；MemoryStore 记住「这个人长期是谁」；Context Manager 决定「这一次模型该看哪一段聊天和哪几条记忆」。**
