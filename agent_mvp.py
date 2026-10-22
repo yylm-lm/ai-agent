@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from langgraph.prebuilt import ToolRuntime
 
 from context_manager import ContextManager, message_content, message_role
+from rolling_state import RollingStateStore, update_from_messages
 
 load_dotenv()
 
@@ -54,6 +55,33 @@ def calculator(a: int, b: int, op: str) -> str:
         return str(a / b)
     else:
         return "不支持的运算符"
+
+
+@tool
+def record_decision(text: str) -> str:
+    """记录一个关键决策，防止后面走回头路。
+
+    当你决定放弃某个方案、选定某个方向时调用。
+    例如：「放弃方案A，因为它无法处理并发」。
+    记录后该决策会一直出现在你的状态里，不必重复解释。
+    """
+    return f"已记录决策：{text}"
+
+
+@tool
+def write_todos(todos: list[dict]) -> str:
+    """更新当前任务的待办清单。
+
+    传入完整列表，每项形如 {"content": "改 auth.ts", "status": "pending"}。
+    status 可用：pending（未开始）/ in_progress（进行中）/ completed（已完成）。
+    切换任务时调用，让状态里的焦点始终是最新的。
+    """
+    if not isinstance(todos, list):
+        return "todos 必须是列表"
+    done = sum(1 for t in todos
+               if isinstance(t, dict)
+               and str(t.get("status")) in ("completed", "done"))
+    return f"已更新待办：{len(todos)} 项，完成 {done} 项"
 
 
 class MemoryStore:
@@ -458,7 +486,8 @@ def _thread_id_of(request) -> str:
     return str(getattr(ctx, "user_id", "") or "")
 
 
-def _build_apply_context_manager(model, cold_store=None):
+def _build_apply_context_manager(model, cold_store=None,
+                                 rolling_state_store=None):
     """生成挂到 create_agent 上的中间件。
 
     返回 **一个列表**（两个中间件）：
@@ -498,6 +527,7 @@ def _build_apply_context_manager(model, cold_store=None):
             thread_id=thread_id,
             summarize=use_summarize,
             cold_store=cold_store,
+            rolling_state_store=rolling_state_store,
         )
         return handler(
             request.override(
@@ -508,18 +538,33 @@ def _build_apply_context_manager(model, cold_store=None):
 
     @after_model
     def index_completed_turn(state, runtime):
-        """模型回答后，把完整问答对索引进冷存储，供后续轮次检索。"""
-        if cold_store is None:
+        """模型回答后做两件事：
+
+        1. 把完整问答对索引进冷存储，供后续轮次检索
+        2. 从工具调用里**确定性**提取事件，更新滚动状态
+
+        为什么滚动状态放在这里：`after_model` 时工具已执行完，
+        能拿到完整的 tool_calls 与结果。
+        """
+        msgs = state.get("messages", [])
+        info = getattr(runtime, "execution_info", None)
+        tid = getattr(info, "thread_id", None) if info else None
+        if not tid or not msgs:
             return None
-        try:
-            msgs = state.get("messages", [])
-            info = getattr(runtime, "execution_info", None)
-            tid = getattr(info, "thread_id", None) if info else None
-            if tid and msgs:
+
+        if cold_store is not None:
+            try:
                 cold_store.index_turns(str(tid), list(msgs))
-        except Exception:
-            # 索引失败不应影响对话
-            pass
+            except Exception:
+                pass
+
+        if rolling_state_store is not None:
+            try:
+                st = rolling_state_store.load(str(tid))
+                update_from_messages(st, list(msgs))
+                rolling_state_store.save(st)
+            except Exception:
+                pass
         return None
 
     return [apply_context_manager, index_completed_turn]
@@ -728,15 +773,25 @@ def main() -> None:
     if not _health["semantic"]:
         print(f"[冷存储] 向量不可用，已降级为关键词检索：{_health['last_error']}")
 
+    # 滚动状态：从工具调用里确定性提取「会话到哪儿了」。
+    # 独立 db，与 Checkpoint / memories / 冷存储分开。
+    rolling_state_store = RollingStateStore("rolling.db")
+
     agent = create_agent(
         model=model,
         tools=[
             get_weather,
             calculator,
             *memory_tools,
+            record_decision,
+            write_todos,
         ],
         middleware=[
-            *_build_apply_context_manager(model, cold_store=cold_store),
+            *_build_apply_context_manager(
+                model,
+                cold_store=cold_store,
+                rolling_state_store=rolling_state_store,
+            ),
             ToolErrorMiddleware(on_error=on_tool_error),
         ],
         checkpointer=checkpointer,

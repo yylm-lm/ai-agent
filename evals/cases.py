@@ -295,3 +295,20 @@ COMPRESSED_RECALL_CASES = [
     (20, 2, "Docker 镜像", "中段主题被压掉后仍可检索"),
     (20, 5, "MySQL 索引", "保留更多轮次时仍可检索"),
 ]
+
+# ---------------------------------------------------------------------------
+# 滚动状态（见 ARCHITECTURE.md 13.12）
+#
+# 事件驱动 + 确定性提取：不调模型，只看工具名与参数。
+# 四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
+#
+# **报错不能看 ToolMessage.status** —— 实测报错时 status 仍是 "success"，
+# 必须看内容特征。这条是踩坑得来的。
+ROLLING_STATE_ERROR_CASES = [
+    ("error TS2304: Cannot find name 'foo'", True, "TypeScript 编译错误"),
+    ("build succeeded in 2.3s", False, "构建成功"),
+    ("", False, "空输出"),
+    ("Traceback (most recent call last):\n  File ...", True, "Python 异常"),
+    ("PASSED 12 tests", False, "测试通过"),
+    ("npm ERR! code ELIFECYCLE", True, "npm 失败"),
+]

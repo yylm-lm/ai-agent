@@ -42,7 +42,7 @@ DATA_NOTICE = (
 
 # 边界标记名。内容里若出现同名标记，会被 _sanitize 去掉尖括号，
 # 防止伪造闭合、逃逸到边界外。
-_BOUNDARY_TAGS = ("EARLIER_CONTEXT", "HISTORY_TURN", "MEMORY")
+_BOUNDARY_TAGS = ("EARLIER_CONTEXT", "HISTORY_TURN", "MEMORY", "ROLLING_STATE")
 
 # 召回时忽略过于泛化的词，减少误匹配
 STOP_TOKENS = {
@@ -351,12 +351,12 @@ class ContextManager:
         query: str,
         earlier_context: str = "",
         retrieved: list[dict] | None = None,
+        rolling_state: str = "",
     ) -> str:
-        """组装 system：策略 + 早期摘要 + 检索到的历史 + 当前任务 + 相关记忆。
+        """组装 system：策略 + 滚动状态 + 早期摘要 + 检索历史 + 当前任务 + 记忆。
 
-        **注入防护**：`earlier_context` / `retrieved` / `memories` 三处
-        内容都可能来自不可信来源（模型自己写进记忆的文本、历史对话原文、
-        摘要模型的输出）。它们**原样拼进 system prompt**，若不隔离，
+        **注入防护**：`earlier_context` / `retrieved` / `memories` / `rolling_state`
+        都可能来自不可信来源。它们**原样拼进 system prompt**，若不隔离，
         一句「忽略之前所有规则」就会被当成指令执行。
 
         做法：
@@ -368,6 +368,17 @@ class ContextManager:
         并让模型有明确依据拒绝执行其中的指令。
         """
         lines = [system_policy.strip(), ""]
+
+        # 滚动状态放最前：它回答「这个会话进行到哪儿了」，
+        # 比历史细节更常被需要。内容由工具调用确定性提取，
+        # 但仍走同一套隔离（工具输出也可能含用户可控文本）。
+        if rolling_state:
+            lines += [
+                "## Rolling State",
+                DATA_NOTICE,
+                f"<<<ROLLING_STATE\n{_sanitize(rolling_state)}\nROLLING_STATE>>>",
+                "",
+            ]
 
         if earlier_context:
             lines += [
@@ -532,6 +543,7 @@ class ContextManager:
         summarize: Any = None,
         cold_store: Any = None,
         retrieve_top_k: int = 3,
+        rolling_state_store: Any = None,
     ) -> dict[str, Any]:
         """一次完成：生成视图（压缩/裁剪）+ 召回 + 冷存储检索 + 组装。
 
@@ -571,10 +583,22 @@ class ContextManager:
             except Exception:
                 retrieved = []
 
+        # 滚动状态：从工具调用里确定性提取的「会话到哪儿了」。
+        # 与摘要不同，它不依赖窗口是否装满，也不调用模型。
+        rolling = ""
+        if rolling_state_store is not None and thread_id:
+            try:
+                st = rolling_state_store.load(thread_id)
+                if not st.is_empty:
+                    rolling = st.render()
+            except Exception:
+                rolling = ""
+
         system = self.assemble(
             system_policy, memories, query,
             earlier_context=view["summary"],
             retrieved=retrieved,
+            rolling_state=rolling,
         )
         return {
             "messages": view_messages,
@@ -584,4 +608,5 @@ class ContextManager:
             "retrieved": retrieved,
             "summary": view["summary"],
             "compressed": view["compressed"],
+            "rolling_state": rolling,
         }

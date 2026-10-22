@@ -31,7 +31,8 @@
 | `agent_mvp.py` | 主程序：模型、工具、MemoryStore、Agent 组装、对话循环 |
 | `context_manager.py` | 上下文管理：`prune` / `build_view`（含压缩）/ `recall` / `assemble` / `prepare` |
 | `cold_store.py` | 冷存储：可检索的历史副本，父子块检索 + 重排 + 低置信过滤（13） |
-| `chunking.py` | 分块：把一轮问答切成父块/子块，并生成命中高亮（13.3） |
+| `chunking.py` | 分块：按 Markdown 结构切成父块/子块，并生成命中高亮（13.4） |
+| `rolling_state.py` | 滚动状态：从工具调用确定性提取事件，不调模型（13.12） |
 | `hybrid_retrieval.py` | 检索算法：BM25、RRF 融合、Cross-Encoder 重排、冲突检测 |
 | `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
 | `agent.md` | 个人开发规范（改完要测、测完提交） |
@@ -41,6 +42,7 @@
 | `.gitignore` | 忽略 `.env` / `__pycache__` / `*.db` / `*.db-shm` / `*.db-wal` / `.models/` / `.idea` / `venv` |
 | `agent.db` | SQLite：Checkpoint 表 + `memories` 长期记忆表（本地数据，不入库） |
 | `cold.db` | SQLite：冷存储索引（turns / children / vec_children，本地数据，不入库） |
+| `rolling.db` | SQLite：滚动状态（每个 thread 一行，本地数据，不入库） |
 | `.models/` | **本地模型缓存**（约 1.2GB，不入库）：embedding + reranker |
 | `venv/` | 项目虚拟环境（本地，不入库） |
 | `ARCHITECTURE.md` | 本文档 |
@@ -912,6 +914,75 @@ DEFAULT_CACHE_DIR = <项目根>/.models/fastembed_cache
 
 主程序启动时会打印这行，向量不可用时明确提示原因，而不是静默降级。
 
+### 13.12 滚动状态（`rolling_state.py`）
+
+**要解决的问题**：模型得从对话流水里自己翻「我们决定了什么」。
+摘要做不到这件事——它是压缩的副产物，只在 838,860 tokens 时生成，
+而且内容是流水，不是结论。
+
+**方案：事件驱动 + 确定性钩子，不调用模型**
+
+理由是 coding agent 的关键状态都能从**工具调用**里直接读出来，
+再让模型总结一遍既贵又不稳。
+
+| 事件 | 来源 | 提取方式 |
+|------|------|---------|
+| 文件修改 | `write_file` / `patch_file` / `edit` 等 | 取 `args.path`，用 `args.old → args.new` 生成摘要 |
+| 命令执行 | `bash` / `npm` / `pytest` 等 | 取 `args.command`，看输出是否报错 |
+| 核心决策 | `record_decision` 专用工具 | 取**参数**里的 `text` |
+| 待办流转 | `todo_write` 专用工具 | 取 `args.todos` 的 content/status |
+
+**两个关键坑（都实测踩过）**
+
+**① 报错不能看 `ToolMessage.status`**
+
+```python
+ToolMessage("error TS2304: Cannot find name 'foo'", status="success")
+```
+
+报错时 `status` 仍然是 `"success"`。必须看内容特征。而且模式要覆盖
+各工具链的真实格式：
+
+```python
+ERROR_PATTERNS = ("error", "err!", "exception", "traceback", ...)
+```
+
+漏了 `"err!"` 就漏掉 npm 的 `npm ERR! code ELIFECYCLE`。
+
+**② 决策要取参数，不是返回值**
+
+工具返回值常是「已记录」，真正的内容在 `args.text` 里。
+第一版取了 `content or args.get("text")`，结果决策记成了「已记录」。
+
+**存储**：独立 SQLite（`rolling.db`），跨进程重启存活。
+
+> 为什么不用内存字典：现有 `_summary_cache` 就是内存字典，
+> 进程重启即丢。而滚动状态代表「这个会话到哪儿了」，不应该丢。
+
+**注入位置**：`## Rolling State`，放在 system 最前（在摘要和历史之前），
+因为它回答的是「现在在哪」，比历史细节更常被需要。
+同样走 `7.3` 的注入隔离（工具输出也可能含用户可控文本）。
+
+**渲染示例**：
+
+```text
+## Rolling State
+**当前焦点**：写文档
+**待办**：
+- [x] 接入滚动状态
+- [ ] 写文档
+**关键决策**：
+- 放弃单文件存储，改用冷存储+检索
+```
+
+**实测**：真实 API 下让模型记录「放弃方案A」+ 建两条待办，
+第 2 轮问「我们之前决定放弃什么方案」，模型准确答出「方案A」，
+并复述了待办进度。
+
+> **已知局限**：模型可能选择 `save_memory` 而不是 `record_decision`
+> （实测出现过），此时决策进了长期记忆、没进滚动状态。
+> 这不是 bug，是工具选择问题；靠 SYSTEM_POLICY 里写清何时用哪个来引导。
+
 ---
 
 ## 14. 学习演进路径（本仓库已覆盖）
@@ -929,6 +1000,9 @@ DEFAULT_CACHE_DIR = <项目根>/.models/fastembed_cache
 11. 上下文压缩：只压视图、不动 Checkpoint（7.2）  
 12. 并发安全：`MemoryStore` 连接加锁（6.2）  
 13. 冷存储 + 父子块检索：子块精准匹配、父块完整返回（13）  
+14. 按 Markdown 结构切分：语义单元而非句子（13.4）  
+15. 注入防护：不可信内容隔离为「数据」（7.3）  
+16. 滚动状态：事件驱动 + 确定性提取，不调模型（13.12）  
 
 ### 待办
 
@@ -938,10 +1012,13 @@ DEFAULT_CACHE_DIR = <项目根>/.models/fastembed_cache
   原文在冷存储里可检索回来，现有「压缩后仍可检索」套件守住。
   阈值高是**有意设计**（用户要求「前面的消息都能看到」），
   不调低；成本问题靠滚动状态 + 检索解决，不靠砍窗口。
-- **滚动状态**：用模型生成结构化状态（用户信息/结论/待办），
-  让「总结」不依赖窗口是否装全。这是**降低每轮成本**的正解。
+- ~~**滚动状态**~~：**已做**（13.12）。事件驱动 + 确定性提取，
+  不调模型，存 SQLite 跨重启。四类事件：文件修改 / 命令执行与报错 /
+  决策 / 待办。
 - **热窗口按 token 预算**：现在按轮次；应改为「从最新往回填，按 token 算」，
   并对单轮超预算做片段选择、按消息类型分配预算权重。
+- **决策工具选择**：实测模型有时用 `save_memory` 而不是 `record_decision`，
+  导致决策进了长期记忆而非滚动状态。需要在 SYSTEM_POLICY 里写清何时用哪个。
 - 压缩的**质量**目前无法评估：只测了机制正确性，没测摘要「抓没抓住要点」。
 - 语义召回覆盖关键词死角：`evals/cases.py` 的 `RECALL_KNOWN_LIMITS`
   3 条应从「已知局限」转为正常样本。
