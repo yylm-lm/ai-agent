@@ -59,11 +59,20 @@ def calculator(a: int, b: int, op: str) -> str:
 
 @tool
 def record_decision(text: str) -> str:
-    """记录一个关键决策，防止后面走回头路。
+    """记录**本次会话内**的一个关键决策，防止后面走回头路。
 
-    当你决定放弃某个方案、选定某个方向时调用。
-    例如：「放弃方案A，因为它无法处理并发」。
-    记录后该决策会一直出现在你的状态里，不必重复解释。
+    用途：你做了一个选择、排除了一条路线时的即时记录。
+    记录后会一直出现在状态栏（## Rolling State）里，不必重复解释。
+
+    **不要用它存跨会话的长期事实** —— 那是 save_memory 的职责。
+
+    例子：
+    - 「放弃方案A，因为它处理不了并发」
+    - 「先修索引再加缓存，顺序不能反」
+    - 「确认是 GC 问题，不是连接池」
+
+    判断口诀：只是这一轮任务里「决定了往哪走、不走哪条」→ 这里；
+    下次开新会话也想知道 → save_memory。
     """
     return f"已记录决策：{text}"
 
@@ -637,13 +646,19 @@ def create_memory_tools():
         runtime: ToolRuntime[Context],
         change_reason: str = "",
     ) -> str:
-        """保存或更新当前用户的长期记忆（支持版本，不覆盖历史）。
+        """保存或更新当前用户的**跨会话**长期记忆（支持版本，不覆盖历史）。
+
+        用途：下次开新会话仍然想知道的事实。
+        **不要用它记「本次任务里的取舍」** —— 那是 record_decision 的职责。
 
         category 必须是以下之一：
         - profile: 用户画像，如 tech_stack、职业、姓名
         - preference: 偏好，如 learning_style
-        - project: 项目状态，如 agent_mvp_status
-        - knowledge: 知识沉淀，如 spring_issue_001 的根因与解决步骤
+        - project: 项目长期状态，如 agent_mvp_status
+        - knowledge: 可复用的知识沉淀，如 spring_issue_001 的根因与解决步骤
+
+        判断口诀：下次开新会话也想知道 → 这里；
+        只是这一轮「决定了往哪走、不走哪条」→ record_decision。
 
         更新已有记忆时请填写 change_reason，说明为何变更。
         """

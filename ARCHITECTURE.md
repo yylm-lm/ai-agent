@@ -1101,9 +1101,52 @@ ERROR_PATTERNS = ("error", "err!", "exception", "traceback", ...)
 第 2 轮问「我们之前决定放弃什么方案」，模型准确答出「方案A」，
 并复述了待办进度。
 
-> **已知局限**：模型可能选择 `save_memory` 而不是 `record_decision`
-> （实测出现过），此时决策进了长期记忆、没进滚动状态。
-> 这不是 bug，是工具选择问题；靠 SYSTEM_POLICY 里写清何时用哪个来引导。
+#### 工具选择：`save_memory` vs `record_decision`
+
+两个工具看起来都能"记住东西"，模型会混用。修法是在 `SYSTEM_POLICY`
+里写张对照表：
+
+| | `save_memory` | `record_decision` |
+|---|---|---|
+| 存什么 | **跨会话**仍成立的稳定事实 | **本次会话内**的取舍与结论 |
+| 例子 | 技术栈、偏好、项目长期状态 | "放弃方案A，因为处理不了并发" |
+| 谁会读 | 未来所有会话 | 本次会话后续轮次的状态栏 |
+
+判断口诀：下次开新会话也想知道 → `save_memory`；
+只是这一轮"决定了往哪走、不走哪条" → `record_decision`。
+
+**为什么必须写清楚**：`save_memory` 的 description 把「项目状态」也
+划进了它的职责，而策略里**完全没提 `record_decision`**。模型的合理
+推断就是「放弃方案A 是一个稳定事实，存进 save_memory」——这不是模型
+犯错，是设计没说清。实测验证过：写清之后，两类内容各自走对了工具。
+
+#### cursor 推进的时机（真实 bug）
+
+修好工具选择后，模型确实调了 `record_decision`，但状态里仍然是空的。
+
+根因不在提取逻辑，而在**何时结束扫描**：`after_model` 是逐次触发的。
+
+```text
+after_model 第 1 次：消息 = [human, ai(tool_calls)]     ← 工具结果还没产生
+                    cursor 被推到 2
+after_model 第 2 次：消息 = [..., tool, ai]             ← 工具结果已到
+                    从 cursor=2 之后开始扫 → 跳过 tool 那条
+```
+
+于是工具结果那一轮永远不被处理，`decisions` 一直是空。
+
+**修法**：只有当末尾没有「等待结果」的工具调用时，才推进 cursor。
+
+```python
+pending_ids  = {call id 有调用}
+answered_ids = {call id 有结果}
+if not (pending_ids - answered_ids):
+    state.cursor = len(messages)
+```
+
+> 这个 bug 现在由 `evals` 的「cursor 推进时机」套件守住，
+> 里面有一条**反证样本**：强制模拟旧行为（无条件推进），
+> 断言它确实会丢结果。否则测试可能只是恰好通过。
 
 ---
 
@@ -1126,6 +1169,8 @@ ERROR_PATTERNS = ("error", "err!", "exception", "traceback", ...)
 15. 注入防护：不可信内容隔离为「数据」（7.4）  
 16. 滚动状态：事件驱动 + 确定性提取，不调模型（13.12）  
 17. 热窗口按 token 预算：四条原则落地（7.3）  
+18. 召回修好虚词与长片段：已知局限 3→1（11.2）  
+19. 决策工具路由 + cursor 推进时机（13.12）  
 
 ### 待办
 
@@ -1141,8 +1186,11 @@ ERROR_PATTERNS = ("error", "err!", "exception", "traceback", ...)
 - ~~**热窗口按 token 预算**~~：**已做**（7.3）。四条原则全部落地：
   按 token 从最新往回填、单条超预算做片段选择、滚动状态独立于窗口、
   按消息类型分配权重。
-- **决策工具选择**：实测模型有时用 `save_memory` 而不是 `record_decision`，
-  导致决策进了长期记忆而非滚动状态。需要在 SYSTEM_POLICY 里写清何时用哪个。
+- ~~**决策工具选择**~~：**已做**（13.12）。`SYSTEM_POLICY` 加了
+  `save_memory` vs `record_decision` 对照表 + 判断口诀；
+  两个工具的 description 也写清了边界。
+  顺带修了一个真 bug：`after_model` 逐次触发导致 cursor 提前推进、
+  跳过工具结果，决策永远进不了状态。
 - 压缩的**质量**目前无法评估：只测了机制正确性，没测摘要「抓没抓住要点」。
 - ~~**语义召回覆盖关键词死角**~~：**已做**（11.2）。3 条已知局限里
   2 条是实现的漏洞（虚词阻断、长片段匹配不上），已修好并转正；

@@ -42,6 +42,7 @@ from cases import (  # noqa: E402
     INJECTION_CASES,
     COMPRESSED_RECALL_CASES,
     ROLLING_STATE_ERROR_CASES,
+    ROLLING_CURSOR_CASES,
     HOT_WINDOW_CASES,
     TOOL_ERROR_CASES,
 )
@@ -87,7 +88,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/10] 召回（记忆该不该注入）")
+    print("\n[1/11] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -149,7 +150,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/10] 上下文裁剪（prune）")
+    print("\n[2/11] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -208,7 +209,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/10] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/11] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -258,7 +259,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/10] 上下文压缩")
+    print("\n[4/11] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -444,7 +445,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/10] 父子块检索")
+    print("\n[5/11] 父子块检索")
 
     import tempfile
 
@@ -622,7 +623,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/10] 分块与高亮")
+    print("\n[6/11] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -723,7 +724,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/10] 注入防护")
+    print("\n[7/11] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -796,7 +797,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/10] 压缩后仍可检索")
+    print("\n[8/11] 压缩后仍可检索")
 
     import tempfile
 
@@ -858,7 +859,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/10] 滚动状态")
+    print("\n[9/11] 滚动状态")
 
     import tempfile
 
@@ -996,13 +997,87 @@ def eval_rolling_state(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+def eval_rolling_cursor(r: Results) -> None:
+    """工具结果必须在「已返回」时才计入状态（cursor 推进时机）。
+
+    实测踩过的真 bug：`after_model` 在「工具调用已发出、结果还没回来」时
+    就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
+    却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
+    """
+    print("\n[11/11] cursor 推进时机")
+
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from rolling_state import RollingState, update_from_messages
+
+    bad = 0
+    for roles, want_dec, want_edit, note in ROLLING_CURSOR_CASES:
+        msgs = []
+        call_id = 0
+        for role in roles:
+            if role == "u":
+                msgs.append(HumanMessage("放弃方案A，记下来"))
+            elif role == "tc":
+                call_id += 1
+                msgs.append(AIMessage("", tool_calls=[{
+                    "name": "record_decision",
+                    "args": {"text": "放弃方案A"},
+                    "id": f"c{call_id}"}]))
+            elif role == "t":
+                msgs.append(ToolMessage("已记录决策：放弃方案A",
+                                       tool_call_id=f"c{call_id}"))
+
+        st = RollingState(thread_id="t")
+        update_from_messages(st, msgs)
+
+        if len(st.decisions) != want_dec:
+            bad += 1
+            r.fail(f"{note}: decisions {len(st.decisions)} != {want_dec}")
+        elif len(st.edits) != want_edit:
+            bad += 1
+            r.fail(f"{note}: edits {len(st.edits)} != {want_edit}")
+    r.suite("cursor 推进时机", bad == 0,
+            f"{len(ROLLING_CURSOR_CASES)} 条样本")
+
+    # --- 关键回归：分两次调用不应丢工具结果 ---
+    msgs_a = [
+        HumanMessage("放弃方案A，记下来"),
+        AIMessage("", tool_calls=[{"name": "record_decision",
+                                "args": {"text": "放弃方案A"}, "id": "c1"}]),
+    ]
+    msgs_b = msgs_a + [
+        ToolMessage("已记录决策：放弃方案A", tool_call_id="c1"),
+        AIMessage("已记录。"),
+    ]
+    st2 = RollingState(thread_id="t")
+    update_from_messages(st2, msgs_a)     # 第一次：结果未回
+    update_from_messages(st2, msgs_b)     # 第二次：结果已回
+    ok_split = len(st2.decisions) == 1
+    if not ok_split:
+        r.fail(f"分两次调用丢了工具结果：decisions={len(st2.decisions)}")
+    r.suite("分两次调用不丢结果", ok_split)
+
+    # --- 反证：无条件推进 cursor 应当丢结果 ---
+    # 确保上面的保护不是空的。
+    st3 = RollingState(thread_id="t")
+    update_from_messages(st3, msgs_a)
+    st3.cursor = len(msgs_a)          # 强制模拟旧行为
+    update_from_messages(st3, msgs_b)
+    ok_control = len(st3.decisions) == 0
+    if not ok_control:
+        r.fail("反证失败：无条件推进 cursor 时仍提取到决策，"
+               "说明保护措施无效或样本无效")
+    r.suite("反证：旧行为会丢结果", ok_control)
+
+
+# ---------------------------------------------------------------------------
 def eval_hot_window(r: Results) -> None:
     """热窗口的 token 预算（四条原则，见 ARCHITECTURE.md 7.4）。
 
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/10] 热窗口 token 预算")
+    print("\n[10/11] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1144,6 +1219,7 @@ def main() -> int:
     eval_compressed_recall(r)
     eval_rolling_state(r)
     eval_hot_window(r)
+    eval_rolling_cursor(r)
 
     print()
     print("=" * 68)

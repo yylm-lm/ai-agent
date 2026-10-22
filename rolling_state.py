@@ -337,7 +337,29 @@ def update_from_messages(state: RollingState,
                 if _is_tool_name(name, TODO_TOOLS):
                     _apply_todo_payload(state, tc.get("args") or {}, "")
 
-    state.cursor = len(messages)
+    # --- cursor 不能无条件推进 ---
+    #
+    # 实测踩过：`after_model` 在「工具调用已发出、结果还没回来」时就触发一次，
+    # 此时最后一条是带 tool_calls 的 AI 消息。如果这时把 cursor 推到末尾，
+    # 下一轮（工具结果已到）就会从 cursor 之后开始，**跳过那条工具结果**，
+    # 决策/文件修改全部丢失。
+    #
+    # 所以：只有当末尾没有「等待结果」的工具调用时，才推进 cursor。
+    pending_ids = {
+        str(tc.get("id"))
+        for m in messages
+        for tc in (getattr(m, "tool_calls", None) or [])
+        if tc.get("id")
+    }
+    answered_ids = {
+        str(getattr(m, "tool_call_id"))
+        for m in messages
+        if getattr(m, "tool_call_id", None)
+    }
+    has_pending = bool(pending_ids - answered_ids)
+
+    if not has_pending:
+        state.cursor = len(messages)
     return state
 
 
