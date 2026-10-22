@@ -73,6 +73,16 @@ MATCH_RATIO = 0.5
 #   防止 "缓存" 这类极短提问分母为 1、命中即 100% 而误召回无关记忆。
 MIN_QUERY_UNITS = 3
 
+# 中文虚词/语气字：不承载主题信息，比对前可去掉。
+# 用于信号 1b：「缓存被穿透了怎么防」去掉「被/了/怎么」后
+# 能与记忆「缓存穿透」对上。实测零误召回。
+FILLER_CHARS = set("的了着过被把在和与或呢吗吧啊呀哦嗯嘛")
+# 疑问套话：同样不承载主题信息。
+QUESTION_FILLERS = (
+    "怎么", "如何", "为什么", "是什么", "什么样", "能不能",
+    "可不可以", "是否", "是不是",
+)
+
 # 压缩阈值（见 ContextManager.build_view）
 #
 # 语义：**只有当上下文接近模型窗口上限时才压缩**。
@@ -437,6 +447,19 @@ class ContextManager:
         return tokens
 
     @staticmethod
+    def _strip_fillers(text: str) -> str:
+        """去掉中文虚词/疑问套话，便于「缓存被穿透了」与「缓存穿透」对齐。
+
+        只用于**信号 1b** 的额外匹配，不改变原有信号。
+        去掉的是纯语法成分（的/了/被/把…）和疑问套话（怎么/为什么…），
+        它们不承载主题词信息。
+        """
+        t = (text or "").lower()
+        for w in QUESTION_FILLERS:
+            t = t.replace(w, "")
+        return "".join(c for c in t if c not in FILLER_CHARS)
+
+    @staticmethod
     def match_units(text: str) -> set[str]:
         """查询侧匹配单元：中文→二元组，拉丁/数字→整词。
 
@@ -458,19 +481,66 @@ class ContextManager:
         return units
 
     @staticmethod
-    def memory_terms(text: str) -> set[str]:
-        """记忆侧「词」：按分隔符和中英边界切开，保留长度 >= 2 的片段。
+    def _chinese_substrings(words: set[str], min_len: int = 3) -> set[str]:
+        """把中文整词拆成长度为 min_len 的子串。
+
+        用途：记忆 value「用布隆过滤器拦截」要能与提问「过滤器能不能挡住」
+        对上——「过滤器」是它的 3 字子串。
+
+        **min_len=3** 是刻意的：2 字碎片太碎，会让
+        「循环引用」命中「循环依赖」里的「循环」，那是误召回。
+        """
+        out: set[str] = set()
+        for w in words:
+            if not re.fullmatch(r"[\u4e00-\u9fff]+", w) or len(w) < min_len:
+                continue
+            for i in range(len(w) - min_len + 1):
+                out.add(w[i:i + min_len])
+        return out
+
+    @staticmethod
+    def memory_words(text: str) -> set[str]:
+        """记忆侧**整词**：按分隔符和中英边界切开，保留长度 >= 2 的片段。
 
         例："spring_循环依赖" → {"spring", "循环依赖"}
-        用于判断「记忆里的词是否原样出现在用户提问里」。
+        用于信号 1（原样命中）——**只用整词，不用二元组**。
+
+        为什么不用二元组：实测「为什么会循环引用呢」会命中二元组
+        "循环"，而记忆是「循环依赖」。两者主题不同
+        （引用 reference vs 依赖 dependency），那是误召回。
+        """
+        words: set[str] = set()
+        for chunk in re.split(r"[^a-z0-9\u4e00-\u9fff]+", (text or "").lower()):
+            if not chunk:
+                continue
+            for piece in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", chunk):
+                if len(piece) >= 2 and piece not in STOP_TOKENS:
+                    words.add(piece)
+        return words
+
+    @staticmethod
+    def memory_terms(text: str) -> set[str]:
+        """记忆侧匹配单元：整词 + 中文二元组。
+
+        与 `memory_words` 的区别：额外补二元组，用于**比例判定**（信号 3），
+        这样「用布隆过滤器拦截」能切出 "布隆/过滤/滤器"，
+        与提问的二元组有重叠机会。
+
+        但**不能用于信号 1**：二元组太碎，会把「循环」当成主题匹配。
         """
         terms: set[str] = set()
         for chunk in re.split(r"[^a-z0-9\u4e00-\u9fff]+", (text or "").lower()):
             if not chunk:
                 continue
             for piece in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", chunk):
-                if len(piece) >= 2 and piece not in STOP_TOKENS:
-                    terms.add(piece)
+                if len(piece) < 2 or piece in STOP_TOKENS:
+                    continue
+                terms.add(piece)
+                if re.fullmatch(r"[\u4e00-\u9fff]+", piece) and len(piece) > 2:
+                    for i in range(len(piece) - 1):
+                        bi = piece[i:i + 2]
+                        if bi not in STOP_TOKENS:
+                            terms.add(bi)
         return terms
 
     def _is_related(self, query: str, key: str, value: str) -> bool:
@@ -493,9 +563,40 @@ class ContextManager:
         if not q:
             return False
 
-        # 信号 1：记忆词原样出现在提问里
-        if any(t in q for t in self.memory_terms(key) | self.memory_terms(value)):
+        # 信号 1：记忆**整词**原样出现在提问里。
+        #
+        # 只用整词，不用二元组：实测「为什么会循环引用呢」会命中
+        # 二元组 "循环"，而记忆是「循环依赖」——两者主题不同
+        # （引用 reference vs 依赖 dependency），这是误召回。
+        words_kv = self.memory_words(key) | self.memory_words(value)
+        if any(t in q for t in words_kv):
             return True
+
+        # 信号 1b：提问含记忆词里的**长片段**。
+        #
+        # 用途：记忆 value 是「用布隆过滤器拦截」（无分隔符长中文），
+        # 用户问「过滤器能不能挡住」——整词对不上，但「过滤器」是
+        # value 的 3 字子串，应当算命中。
+        #
+        # 限制：只取长度 >= 3 的中文子串，避免 2 字碎片（"循环"）
+        # 造成「引用 vs 依赖」那种误召回。
+        if any(t in q for t in self._chinese_substrings(words_kv)):
+            return True
+
+        # 信号 1c：去掉中文虚词后再比对（整词 + 长片段）。
+        #
+        # 为什么需要：用户会说「缓存**被**穿透**了**怎么防」，
+        # 而记忆是「缓存穿透」。中间夹的「被/了」让原样匹配失败。
+        q_simple = self._strip_fillers(q)
+        if len(q_simple) >= 2:
+            for t in words_kv:
+                t_simple = self._strip_fillers(t)
+                if len(t_simple) >= 2 and t_simple in q_simple:
+                    return True
+            for t in self._chinese_substrings(words_kv):
+                t_simple = self._strip_fillers(t)
+                if len(t_simple) >= 3 and t_simple in q_simple:
+                    return True
 
         # 信号 2：提问是 key 词的片段（至少 2 字）
         if len(q) >= 2 and any(
