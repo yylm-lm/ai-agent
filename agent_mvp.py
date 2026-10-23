@@ -44,6 +44,8 @@ context_manager = ContextManager(max_related_per_category=5)
 #
 # 这里显式设一个值，并在 main() 里把该异常翻译成「达到工具调用上限」。
 # 25 是主流 coding agent 的常见量级（Claude Code / Cline 同数量级）。
+MAX_TOOL_ROUNDS = 25
+
 # 需要人工确认的工具。
 #
 # 只拦**写操作**：读文件、列目录、搜索、跑命令都不拦
@@ -52,9 +54,13 @@ context_manager = ContextManager(max_related_per_category=5)
 # 为什么写操作要拦：改错文件的代价远大于多点一次回车。
 # 主流 coding agent 都是这个策略（Claude Code 的 Edit/Write 要批准，
 # Read/Grep 不用）。
+#
+# `git_commit` 也算写操作：它改变了仓库状态。虽然比改文件温和
+# （随时能 reset），但让用户看一眼「要提交什么」是值得的。
 CONFIRM_TOOLS = {
     "write_file": True,
     "patch_file": True,
+    "git_commit": True,
 }
 
 MAX_TOOL_ROUNDS = 25
@@ -834,13 +840,33 @@ def create_coding_tools():
     @tool
     def search_files(pattern: str, path: str = ".",
                      include: str = "*") -> str:
-        """按正则表达式搜索文件内容，返回 文件:行号: 内容。
+        """按正则表达式搜索文件**内容**，返回 文件:行号: 内容。
 
         include 是文件名过滤，如 "*.py"。
         找代码比逐个 read_file 快得多。
+
+        注意：这是搜内容。要找**文件**（如「所有测试文件」）用 glob_files。
         """
         try:
             return fs.search_files(pattern, path=path, include=include)
+        except (PathError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def glob_files(pattern: str, path: str = ".") -> str:
+        """按**文件名模式**查找文件（不搜内容）。
+
+        支持 glob 语法：
+        - `*.py`        所有 py 文件（递归各层）
+        - `**/*.py`     同上，显式递归
+        - `src/**/*.ts` 指定目录下递归
+        - `test_*.py`   测试文件
+
+        用途：找「所有测试文件」「所有配置文件」这类按名字定位的任务。
+        按内容找用 search_files。
+        """
+        try:
+            return fs.glob_files(pattern, path=path)
         except (PathError, ValueError) as exc:
             raise ValueError(str(exc)) from None
 
@@ -891,8 +917,64 @@ def create_coding_tools():
         except (CommandError, ValueError) as exc:
             raise ValueError(str(exc)) from None
 
-    return [read_file, list_files, search_files,
-            write_file, patch_file, run_command]
+    # ---------- git ----------
+    from tools_git import GitError, GitTools
+
+    git = GitTools()
+
+    @tool
+    def git_status() -> str:
+        """查看工作区的改动（哪些文件被改了）。
+
+        改完代码后建议先看一眼，确认改的是预期的文件。
+        """
+        try:
+            return git.git_status()
+        except GitError as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def git_diff(path: str = "", staged: bool = False) -> str:
+        """查看具体改了什么（逐行 diff）。
+
+        path 留空看全部；只看某个文件就传路径。
+        提交前用它确认改动内容是否符合预期。
+        """
+        try:
+            return git.git_diff(path=path, staged=staged)
+        except (GitError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def git_commit(message: str = "", paths: list[str] | None = None) -> str:
+        """把当前改动提交到 git，方便出问题时回退。
+
+        message 留空则按改动文件自动生成。
+        paths 留空提交全部改动；指定则只提交这些文件。
+
+        **只做本地提交，不 push**。push 影响别人，必须由人手动做。
+        建议：完成一个小阶段就提交一次，不要攒一大坨。
+        """
+        try:
+            return git.git_commit(message=message, paths=paths)
+        except (GitError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+
+    @tool
+    def git_restore(path: str) -> str:
+        """把一个**已跟踪**文件的改动还原到上次提交的状态。
+
+        用于改错之后回退。注意：新建的未跟踪文件无法用它还原
+        （删除文件不在本工具的能力范围内）。
+        """
+        try:
+            return git.git_restore(path)
+        except (GitError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+
+    return [read_file, list_files, search_files, glob_files,
+            write_file, patch_file, run_command,
+            git_status, git_diff, git_commit, git_restore]
 
 
 
@@ -1062,6 +1144,10 @@ def _run_turn_streaming(agent, question: str, config: dict,
     # 一旦确认流式不可用，本轮后续都走 invoke。
     stream_broken = False
 
+    # 本轮的确认状态。**每轮重置** —— 用户同意一次改 A 文件，
+    # 不代表下次改 B 文件也可以不问。
+    approval = ApprovalState()
+
     while True:
         try:
             if stream_broken:
@@ -1136,7 +1222,7 @@ def _run_turn_streaming(agent, question: str, config: dict,
         if not state.next:
             return
 
-        approved = _ask_approval(state)
+        approved = _ask_approval(state, approval)
         if approved is None:
             print("  [已拒绝，模型会收到拒绝原因]")
             payload = Command(resume={"decisions": [_reject_decision(state)]})
@@ -1176,15 +1262,60 @@ def _pending_writes(state) -> list[dict]:
     return out
 
 
-def _ask_approval(state) -> list[dict] | None:
+class ApprovalState:
+    """本轮任务的确认状态（跨多次中断存活）。
+
+    为什么要这个：一个任务可能连续改 5 个文件，每次都问一遍
+    「放行？」很烦。用户应该说一次「这些我都同意」。
+
+    三种模式：
+      ask     每次都问（默认）
+      all     本次任务内全部放行（用户选了「全部同意」）
+      none    本次任务内全部拒绝（用户选了「全部拒绝」）
+
+    **作用域是「本轮任务」**：每次 `_run_turn_streaming` 开始时重置，
+    不会跨问题延续 —— 否则用户同意了一次改 A 文件，
+    下次让它改 B 文件也会被静默放行，那是危险的。
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.mode = "ask"
+        self.count = 0
+
+    @property
+    def auto_approve(self) -> bool:
+        return self.mode == "all"
+
+    @property
+    def auto_reject(self) -> bool:
+        return self.mode == "none"
+
+
+def _ask_approval(state, approval: ApprovalState) -> list[dict] | None:
     """展示待确认的写操作，问用户是否放行。
 
     返回 decisions 列表；用户拒绝时返回 None。
+
+    `approval` 记录本轮任务的选择：用户选「全部同意」后，
+    后续中断不再询问。
     """
     pending = _pending_writes(state)
     if not pending:
         # 拿不到结构化信息时，退回「一律放行」而不是卡死
         return [{"type": "approve"}]
+
+    # 本轮已选择「全部同意 / 全部拒绝」→ 不再问
+    if approval.auto_approve:
+        approval.count += len(pending)
+        print(f"  [已按「本轮全部同意」放行 {len(pending)} 个操作]")
+        return [{"type": "approve"} for _ in pending]
+    if approval.auto_reject:
+        approval.count += len(pending)
+        print(f"  [已按「本轮全部拒绝」拒绝 {len(pending)} 个操作]")
+        return None
 
     print()
     print("─" * 60)
@@ -1197,7 +1328,7 @@ def _ask_approval(state) -> list[dict] | None:
         if desc:
             print(f"      {desc}")
         # 写文件时把内容预览出来 —— 这是确认的意义所在
-        for key in ("content", "new"):
+        for key in ("content", "new", "message"):
             body = args.get(key)
             if isinstance(body, str) and body:
                 preview = body if len(body) <= 600 else body[:600] + "…"
@@ -1207,14 +1338,27 @@ def _ask_approval(state) -> list[dict] | None:
                 break
     print("─" * 60)
 
+    prompt = ("放行？[y=同意 / n=拒绝 / a=本轮全部同意 / "
+              "x=本轮全部拒绝] ")
     try:
-        answer = input("放行？[y=同意 / n=拒绝 / 其他=同意] ").strip().lower()
+        answer = input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print("\n[已取消]")
         return None
 
     if answer in ("n", "no", "拒绝"):
         return None
+    if answer in ("a", "all", "全部同意"):
+        approval.mode = "all"
+        approval.count += len(pending)
+        print(f"  [本轮后续 {len(pending)} 个及之后的操作都不再询问]")
+        return [{"type": "approve"} for _ in pending]
+    if answer in ("x", "none", "全部拒绝"):
+        approval.mode = "none"
+        approval.count += len(pending)
+        return None
+
+    approval.count += len(pending)
     return [{"type": "approve"} for _ in pending]
 
 

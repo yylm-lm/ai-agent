@@ -82,16 +82,36 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 | 按轮次裁剪窗口 | 一条工具输出 655 tokens = 34 个用户问题，必须按 token 算 |
 | 实现完就以为生效了 | 必须断言入口点真的在用新分支（曾经 `keep_turns=6` 绕过了 token 预算） |
 
+## 工具速查
+
+| 工具 | 用途 | 注意 |
+|---|---|---|
+| `read_file` | 读文件（带行号） | 大文件用 `offset`/`limit` 分段 |
+| `list_files` | 列目录 | depth 最多 3 层 |
+| `search_files` | 按**内容**搜（正则） | 返回 `文件:行号: 内容` |
+| `glob_files` | 按**文件名**找 | `*.py` / `**/*.py` / `test_*.py` |
+| `write_file` | 创建或覆盖 | **覆盖前必须先 read** |
+| `patch_file` | 精确替换 | **必须先 read + `old` 必须唯一** |
+| `run_command` | 执行 shell | 走 bash（用 `/` 不用 `\`） |
+| `git_status` / `git_diff` | 看改动 | 改完先看一眼 |
+| `git_commit` | 提交（需确认） | 完成小阶段就提交一次 |
+| `git_restore` | 回退未提交改动 | 只对已跟踪文件有效 |
+
+**没有 `push`**，也**没有删除工具**。push 必须由人手动做。
+
 ## 改代码的推荐流程
 
-1. `search_files` 或 `read_file` 先看清现状，不要凭印象改
+1. `glob_files` 或 `search_files` 先定位，`read_file` 看清现状，不要凭印象改
 2. `patch_file` 精确替换（`old` 必须唯一）
 3. 跑 `evals/run_evals.py`
 4. 同步更新 `ARCHITECTURE.md`（结构/流程/配置有变时）
-5. 提交
+5. `git_commit` 提交（完成一个小阶段就提交，不要攒一大坨）
+
+写操作会暂停等确认：`y`=同意 / `n`=拒绝 / `a`=本轮全部同意 /
+`x`=本轮全部拒绝。改多个文件时用 `a`，省得反复按。
 
 ## 文档
 
-- `ARCHITECTURE.md` —— 完整设计说明，16 节
+- `ARCHITECTURE.md` —— 完整设计说明，18 节
 - `evals/README.md` —— 评估集怎么加样本
 - `agent.md` —— 给**人**看的开发规范（比本文件更细，含实测数据）

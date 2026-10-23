@@ -93,7 +93,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/14] 召回（记忆该不该注入）")
+    print("\n[1/15] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -155,7 +155,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/14] 上下文裁剪（prune）")
+    print("\n[2/15] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -214,7 +214,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/14] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/15] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -264,7 +264,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/14] 上下文压缩")
+    print("\n[4/15] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -457,7 +457,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[12/14] 压缩质量")
+    print("\n[12/15] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -639,7 +639,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/14] 父子块检索")
+    print("\n[5/15] 父子块检索")
 
     import tempfile
 
@@ -817,7 +817,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/14] 分块与高亮")
+    print("\n[6/15] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -918,7 +918,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/14] 注入防护")
+    print("\n[7/15] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -991,7 +991,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/14] 压缩后仍可检索")
+    print("\n[8/15] 压缩后仍可检索")
 
     import tempfile
 
@@ -1053,7 +1053,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/14] 滚动状态")
+    print("\n[9/15] 滚动状态")
 
     import tempfile
 
@@ -1198,7 +1198,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[11/14] cursor 推进时机")
+    print("\n[11/15] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -1271,7 +1271,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/14] 热窗口 token 预算")
+    print("\n[10/15] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1442,7 +1442,7 @@ def eval_coding_tools(r: Results) -> None:
     **攻击样本是重点**：只测正常路径等于没测边界。
     这条原则来自 `agent.md`：新样本必须能失败。
     """
-    print("\n[13/14] coding 工具边界")
+    print("\n[13/15] coding 工具边界")
 
     from tools_fs import FileTools, PathError
     from tools_shell import CommandError, ShellTools, check_command
@@ -1570,18 +1570,209 @@ def eval_coding_tools(r: Results) -> None:
 
     tools = agent_mvp.create_coding_tools()
     names = {t.name for t in tools}
-    expect = {"read_file", "list_files", "search_files",
-              "write_file", "patch_file", "run_command"}
+    # 11 个工具，分三组：
+    #   文件 7：读 / 列 / 内容搜 / 文件名搜(glob) / 写 / 精确替换 / 终端
+    #   git  4：status / diff / commit / restore
+    expect = {
+        "read_file", "list_files", "search_files", "glob_files",
+        "write_file", "patch_file", "run_command",
+        "git_status", "git_diff", "git_commit", "git_restore",
+    }
     ok_reg = names == expect
     if not ok_reg:
-        r.fail(f"coding 工具集不符：{sorted(names)}")
-    r.suite("coding 工具注册 6 个", ok_reg, ",".join(sorted(names)))
+        missing = expect - names
+        extra = names - expect
+        r.fail(f"coding 工具集不符：缺 {sorted(missing)}，多 {sorted(extra)}")
+    r.suite("coding 工具注册 11 个", ok_reg, f"{len(names)} 个")
+
+    # --- 必须有 glob（按文件名找，区别于按内容搜）---
+    ok_glob = "glob_files" in names
+    if not ok_glob:
+        r.fail("缺少 glob_files —— 无法按文件名模式查找")
+    r.suite("有 glob_files", ok_glob)
+
+    # --- git 能力齐全，且**不含 push** ---
+    git_tools = {"git_status", "git_diff", "git_commit", "git_restore"}
+    ok_git = git_tools <= names
+    if not ok_git:
+        r.fail(f"git 工具缺失：{sorted(git_tools - names)}")
+    r.suite("git 工具齐全", ok_git, f"{len(git_tools)} 个")
+
+    ok_no_push = not any("push" in n for n in names)
+    if not ok_no_push:
+        r.fail("工具集里出现了 push —— push 必须由人手动做")
+    r.suite("无 push 工具", ok_no_push)
 
     # --- 没有删除工具（用户要求）---
     ok_no_del = "delete_file" not in names and "remove_file" not in names
     if not ok_no_del:
         r.fail("工具集里出现了删除工具")
     r.suite("无删除工具", ok_no_del)
+
+
+# ---------------------------------------------------------------------------
+def eval_agent_toolkit(r: Results) -> None:
+    """本轮新增的三项能力：glob / git / 批量确认（见 ARCHITECTURE.md 18）。
+
+    每项都对应一个真实的编码痛点：
+      glob   —— 按文件名找（search_files 只能按内容搜）
+      git    —— 改错了能回退
+      批量确认 —— 改 5 个文件不用按 5 次回车
+    """
+    print("\n[15/15] 工具补齐")
+
+    import tempfile
+
+    from tools_fs import FileTools, PathError
+    from tools_git import GitTools
+
+    # ---------- ① glob ----------
+    fs = FileTools()
+    out = fs.glob_files("*.py")
+    ok_glob = ".py" in out and "个文件" in out
+    if not ok_glob:
+        r.fail(f"glob_files 未找到 py 文件：{out[:60]}")
+    r.suite("glob 按文件名查找", ok_glob, out.splitlines()[0][:40])
+
+    # 递归模式：**必须用多层目录测**，不能用 evals/ 这种扁平目录。
+    # 实测踩过：`*.py` 和 `**/*.py` 在扁平目录里结果相同
+    # （无 ** 时按 basename 匹配），所以破坏 ** 逻辑也测不出来。
+    deep = tempfile.mkdtemp(dir=fs.workspace)
+    try:
+        os.makedirs(os.path.join(deep, "a", "b"), exist_ok=True)
+        for rel in ("top.py", "a/mid.py", "a/b/deep.py"):
+            with open(os.path.join(deep, rel), "w", encoding="utf-8") as f:
+                f.write("# x\n")
+        rel_deep = os.path.relpath(deep, fs.workspace)
+
+        out_rec = fs.glob_files("**/*.py", path=rel_deep)
+        ok_rec = all(x in out_rec for x in ("top.py", "mid.py", "deep.py"))
+        if not ok_rec:
+            r.fail(f"glob ** 递归没找到全部：{out_rec[:120]}")
+        r.suite("glob 支持 ** 递归", ok_rec, "3 层目录")
+    finally:
+        import shutil as _sh
+
+        _sh.rmtree(deep, ignore_errors=True)
+
+    # 不匹配时给建议（而不是干巴巴的空）
+    out_none = fs.glob_files("*.nonexistent_ext")
+    ok_hint = "无匹配" in out_none and "**/" in out_none
+    if not ok_hint:
+        r.fail(f"glob 无匹配时缺少提示：{out_none[:60]}")
+    r.suite("glob 无匹配给建议", ok_hint)
+
+    # 受保护路径不出现
+    ok_clean = "venv/" not in out and ".models" not in out
+    if not ok_clean:
+        r.fail("glob 结果里混入了受保护目录")
+    r.suite("glob 跳过受保护目录", ok_clean)
+
+    # 越界被拒
+    try:
+        fs.glob_files("*.py", path="../../")
+        r.fail("glob 未拒绝越界路径")
+        ok_bound = False
+    except PathError:
+        ok_bound = True
+    r.suite("glob 拒绝越界", ok_bound)
+
+    # ---------- ② git ----------
+    # 在临时仓库里测，不碰真实项目
+    tmp = tempfile.mkdtemp()
+    try:
+        import subprocess
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+        subprocess.run(["git", "config", "user.email", "e@e"],
+                       cwd=tmp, check=True)
+        subprocess.run(["git", "config", "user.name", "e"],
+                       cwd=tmp, check=True)
+
+        g = GitTools(workspace=tmp)
+        ok_status = "git status" in g.git_status()
+        if not ok_status:
+            r.fail("git_status 无输出")
+        r.suite("git_status 可用", ok_status)
+
+        # 新文件应出现在 diff 里（git diff 本身不显示未跟踪文件）
+        f1 = os.path.join(tmp, "x.txt")
+        with open(f1, "w", encoding="utf-8") as f:
+            f.write("hello\n")
+        d = g.git_diff()
+        ok_diff = "hello" in d or "x.txt" in d
+        if not ok_diff:
+            r.fail(f"git_diff 看不到新文件：{d[:80]}")
+        r.suite("git_diff 含未跟踪文件", ok_diff)
+
+        # 提交
+        c = g.git_commit("测试提交")
+        ok_commit = "已提交" in c
+        if not ok_commit:
+            r.fail(f"git_commit 失败：{c[:80]}")
+        r.suite("git_commit 可用", ok_commit)
+
+        # 无改动时不重复提交
+        #
+        # 注意要捕获异常：若实现坏掉，`git_commit` 可能抛 GitError
+        # （而不是返回「没有改动」）。实测踩过——破坏后测试直接崩，
+        # 输出被 traceback 打断，反而看不出是哪条断言失败。
+        ok_idle = False
+        try:
+            c2 = g.git_commit("再提交")
+            ok_idle = "没有改动" in c2
+            if not ok_idle:
+                r.fail(f"无改动仍提交了：{c2[:80]}")
+        except Exception as exc:  # noqa: BLE001
+            r.fail(f"无改动时 git_commit 抛异常：{type(exc).__name__}")
+        r.suite("无改动不提交", ok_idle)
+
+        # restore 回退
+        with open(f1, "w", encoding="utf-8") as f:
+            f.write("changed\n")
+        g.git_restore("x.txt")
+        with open(f1, encoding="utf-8") as f:
+            ok_restore = f.read() == "hello\n"
+        if not ok_restore:
+            r.fail("git_restore 未还原内容")
+        r.suite("git_restore 可回退", ok_restore)
+
+        # 越界被拒
+        try:
+            g.git_diff("../../etc/passwd")
+            r.fail("git_diff 未拒绝越界路径")
+            ok_gbound = False
+        except Exception:
+            ok_gbound = True
+        r.suite("git 拒绝越界", ok_gbound)
+    finally:
+        import shutil
+
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---------- ③ 批量确认 ----------
+    import agent_mvp
+
+    st = agent_mvp.ApprovalState()
+    ok_state = (st.mode == "ask" and not st.auto_approve
+                and not st.auto_reject)
+    if not ok_state:
+        r.fail(f"ApprovalState 初始状态不对：{st.mode}")
+    r.suite("确认状态初始为 ask", ok_state)
+
+    st.mode = "all"
+    ok_all = st.auto_approve and not st.auto_reject
+    st.reset()
+    ok_reset = st.mode == "ask"
+    if not (ok_all and ok_reset):
+        r.fail("ApprovalState 模式切换异常")
+    r.suite("确认状态可切换/重置", ok_all and ok_reset)
+
+    # git_commit 必须纳入确认（它改变仓库状态）
+    ok_confirm_git = agent_mvp.CONFIRM_TOOLS.get("git_commit") is True
+    if not ok_confirm_git:
+        r.fail("git_commit 未纳入确认")
+    r.suite("git_commit 需确认", ok_confirm_git)
 
 
 # ---------------------------------------------------------------------------
@@ -1595,7 +1786,7 @@ def eval_agent_runtime(r: Results) -> None:
       4. 项目说明（AGENTS.md）被加载进 system prompt
       5. 写操作需确认，读操作不拦
     """
-    print("\n[14/14] 运行时健壮性")
+    print("\n[14/15] 运行时健壮性")
 
     import agent_mvp
     from context_manager import (
@@ -1894,6 +2085,7 @@ def main() -> int:
     eval_rolling_cursor(r)
     eval_coding_tools(r)
     eval_agent_runtime(r)
+    eval_agent_toolkit(r)
 
     print()
     print("=" * 68)

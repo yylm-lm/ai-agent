@@ -65,6 +65,8 @@ MAX_READ_CHARS = 200_000
 MAX_WRITE_CHARS = 500_000
 # 搜索结果上限
 MAX_SEARCH_RESULTS = 100
+# glob 结果上限
+MAX_GLOB_RESULTS = 200
 
 # 视为二进制的扩展名（不读内容，避免乱码）
 BINARY_SUFFIXES = {
@@ -256,6 +258,87 @@ class FileTools:
                     lines.append(f"{prefix}{name}  ({size:,} 字节)")
 
     # ---------- 搜索 ----------
+    def glob_files(self, pattern: str, path: str = ".") -> str:
+        """按**文件名模式**查找文件（区别于 search_files 按内容搜）。
+
+        支持 glob 语法：
+            *.py            当前目录的 py 文件
+            **/*.py         递归所有 py 文件
+            src/**/*.test.ts
+            test_*.py
+
+        为什么需要它：`search_files` 只能按内容搜，`list_files` 只能列目录。
+        要「找出所有测试文件」这类任务，只能靠 list_files 递归再自己过滤，
+        既笨又容易漏（depth 最多 3 层）。
+        """
+        raw = (pattern or "").strip()
+        if not raw:
+            raise PathError("pattern 不能为空")
+
+        base = resolve_path(path)
+        if not os.path.isdir(base):
+            raise PathError(f"{path!r} 不是目录")
+
+        # 统一用 / 分隔，避免 Windows 反斜杠与 glob 语法冲突
+        pattern_norm = raw.replace("\\", "/")
+
+        matches: list[str] = []
+        truncated = False
+
+        # 用 os.walk 而不是 pathlib.glob，因为要跳过受保护目录
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs
+                       if not self._is_denied(os.path.join(root, d))]
+            for name in files:
+                full = os.path.join(root, name)
+                if self._is_denied(full):
+                    continue
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                if self._glob_match(rel, name, pattern_norm):
+                    try:
+                        size = os.path.getsize(full)
+                    except OSError:
+                        size = 0
+                    matches.append(
+                        f"{_rel(full)}  ({size:,} 字节)")
+                    if len(matches) >= MAX_GLOB_RESULTS:
+                        truncated = True
+                        break
+            if truncated:
+                break
+
+        if not matches:
+            return (f"[无匹配] 模式 {pattern!r} 在 {_rel(base)} 下没找到文件。"
+                    f"试试 **/{pattern_norm} 递归查找。")
+
+        matches.sort()
+        header = f"[{len(matches)} 个文件]"
+        if truncated:
+            header += f"（已截断，最多 {MAX_GLOB_RESULTS} 个）"
+        return header + "\n" + "\n".join(matches)
+
+    @staticmethod
+    def _glob_match(rel_path: str, name: str, pattern: str) -> bool:
+        """判断相对路径是否匹配 glob 模式。
+
+        `**` 表示任意层级目录；没有 `**` 时只匹配 basename
+        （这样 `*.py` 在递归遍历里也能找到所有层的 py 文件，
+        符合用户直觉）。
+        """
+        if "**" in pattern:
+            # 把 ** 转成正则：任意字符（含 /）
+            regex = re.escape(pattern)
+            regex = regex.replace(r"\*\*/", "(?:.*/)?")
+            regex = regex.replace(r"\*\*", ".*")
+            regex = regex.replace(r"\*", "[^/]*")
+            regex = regex.replace(r"\?", "[^/]")
+            return re.fullmatch(regex, rel_path) is not None
+
+        # 不含 ** 时：匹配 basename，或匹配相对路径尾部
+        if Path(name).match(pattern):
+            return True
+        return Path(rel_path).match(pattern)
+
     def search_files(self, pattern: str, path: str = ".",
                      include: str = "*") -> str:
         """按正则搜索文件内容，返回 文件:行号: 内容。"""
