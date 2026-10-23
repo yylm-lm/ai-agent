@@ -23,7 +23,15 @@ load_dotenv()
 
 MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 
-context_manager = ContextManager(keep_turns=6, max_related_per_category=5)
+# 上下文管理：默认按 **token 预算**（HOT_WINDOW_TOKENS = 32768）。
+#
+# **不要传 keep_turns**：那会走旧的「按轮次裁剪」分支，绕过 token 预算。
+# 实测差异很大（600 条消息 / 36,100 tokens 的对话）：
+#     keep_turns=6  -> 保留 18 条（只剩最近 6 轮，前面的全丢）
+#     默认预算      -> 保留 560 条（用满 32,740 / 32,768）
+# 按轮次裁剪对「一句『好的』(8 tokens)」和「一条工具长输出 (655 tokens)」
+# 一视同仁，这正是 7.3 要解决的问题。
+context_manager = ContextManager(max_related_per_category=5)
 
 
 def make_thread_id(user_id: str, session_id: str) -> str:

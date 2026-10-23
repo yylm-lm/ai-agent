@@ -1394,6 +1394,25 @@ def eval_hot_window(r: Results) -> None:
         r.fail(f"HOT_WINDOW_TOKENS 变了：{HOT_WINDOW_TOKENS}")
     r.suite("默认预算 32768", ok_const, str(HOT_WINDOW_TOKENS))
 
+    # --- 主程序必须走 token 预算，不能退回按轮次 ---
+    #
+    # 实测踩过的真问题：`agent_mvp.py` 里曾经写着
+    # `ContextManager(keep_turns=6, ...)`，那会走旧的按轮次分支，
+    # **完全绕过 token 预算**。600 条消息的对话只保留 18 条（最近 6 轮），
+    # 而不是按预算保留 560 条。
+    #
+    # 这条断言守住「主程序的 context_manager 不设 keep_turns」。
+    import agent_mvp
+
+    main_cm = agent_mvp.context_manager
+    ok_main = (main_cm.keep_turns is None
+               and main_cm.hot_window_tokens == HOT_WINDOW_TOKENS)
+    if not ok_main:
+        r.fail(f"主程序未走 token 预算：keep_turns={main_cm.keep_turns!r}，"
+               f"hot_window_tokens={main_cm.hot_window_tokens}")
+    r.suite("主程序走 token 预算", ok_main,
+            f"keep_turns={main_cm.keep_turns!r}")
+
 
 # ---------------------------------------------------------------------------
 def eval_coding_tools(r: Results) -> None:

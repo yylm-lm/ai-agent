@@ -508,6 +508,31 @@ elif self.hot_window_tokens > 0:     # 默认 → token 预算
 > **为什么保留 `keep_turns`**：既有 30+ 个裁剪测试和调用方在用，
 > 直接删会破坏兼容。它是「显式指定」的逃生口，不是默认路径。
 
+#### 主程序曾误用旧分支（已修）
+
+`agent_mvp.py` 里曾经写着：
+
+```python
+context_manager = ContextManager(keep_turns=6, max_related_per_category=5)
+```
+
+只要传了 `keep_turns` 就进「按轮次」分支，**token 预算完全被绕过**。
+也就是说 7.3 实现之后，主程序实际跑的还是旧行为。
+
+实测差异（600 条消息 / 36,100 tokens）：
+
+| 配置 | 保留 |
+|---|---|
+| `keep_turns=6` | **18 条**（只剩最近 6 轮，前面全丢） |
+| 默认（不传） | **560 条**（用满 32,740 / 32,768） |
+
+修法就是去掉 `keep_turns` 参数。并加了一条常驻断言
+（`主程序走 token 预算`）检查 `agent_mvp.context_manager.keep_turns is None`
+—— 改回去评估集立刻失败。
+
+> **教训**：代码写对不等于生效。入口点用了哪条分支，必须有断言守住，
+> 否则「实现了但没启用」可以和「实现了」看起来一样。
+
 ---
 
 ### 7.4 注入防护（`assemble`）
@@ -1409,9 +1434,12 @@ DENY_PATTERNS           # 单子命令即可判定
 - ~~**coding agent 工具**~~：**已做**（14）。6 个工具（读/写/精确替换/
   列目录/搜索/终端），照搬 Claude Code 的「唯一性 + read-before-edit」，
   路径沙箱 + 终端灾难命令拦截。端到端实测跑通，20 条攻击样本守住边界。
-- **热窗口主程序仍用 `keep_turns=6`**：`agent_mvp.py` 第 26 行
-  `ContextManager(keep_turns=6)` 走的是旧的按轮次裁剪，
-  **绕过了 7.3 的 token 预算**。应改为默认（不传 keep_turns）让预算生效。
+- ~~**热窗口主程序仍用 `keep_turns=6`**~~：**已修**（7.3 末）。
+  `agent_mvp.py` 改成 `ContextManager(max_related_per_category=5)`，
+  不再传 `keep_turns`，让 token 预算生效。
+  实测差异（600 条消息 / 36,100 tokens）：
+  `keep_turns=6` 只留 **18 条**（最近 6 轮），默认预算留 **560 条**。
+  已加常驻断言守住，改回去评估集立刻失败。
 
 ---
 
