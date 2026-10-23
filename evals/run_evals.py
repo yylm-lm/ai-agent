@@ -1389,11 +1389,31 @@ def eval_hot_window(r: Results) -> None:
     r.suite("滚动状态独立于窗口", ok_resident)
     rs.close()
 
-    # --- 常量与文档一致 ---
-    ok_const = HOT_WINDOW_TOKENS == 32768
+    # --- 常量必须从模型窗口推导，不能写死 ---
+    #
+    # 曾经写死 32,768（= 窗口的 3.1%），理由是「100 轮累计要发 247 万」——
+    # 但那是**累计值**，用它论证「每轮只能发 3 万」是错的。
+    # 后果：100 万 token 的窗口只用了 3.1%，读 4 个文件就满。
+    #
+    # 现在热窗口 = 窗口 × 80%（与压缩阈值对齐）：
+    # 平时全给，接近上限才压缩 —— 这才是「到 80% 才压」的字面意思。
+    from context_manager import (
+        CONTEXT_WINDOW_TOKENS, MAX_SINGLE_MESSAGE_TOKENS,
+        SUMMARIZE_AT_RATIO, SUMMARIZE_AT_TOKENS,
+    )
+
+    ok_const = (HOT_WINDOW_TOKENS == SUMMARIZE_AT_TOKENS
+                == int(CONTEXT_WINDOW_TOKENS * SUMMARIZE_AT_RATIO))
     if not ok_const:
-        r.fail(f"HOT_WINDOW_TOKENS 变了：{HOT_WINDOW_TOKENS}")
-    r.suite("默认预算 32768", ok_const, str(HOT_WINDOW_TOKENS))
+        r.fail(f"热窗口未与压缩阈值对齐：{HOT_WINDOW_TOKENS} vs "
+               f"{SUMMARIZE_AT_TOKENS}")
+    r.suite("热窗口 = 窗口×80%", ok_const, f"{HOT_WINDOW_TOKENS:,}")
+
+    # 单条上限也必须从窗口推导，且要真的能约束住
+    ok_cap = (0 < MAX_SINGLE_MESSAGE_TOKENS < HOT_WINDOW_TOKENS)
+    if not ok_cap:
+        r.fail(f"单条上限不合理：{MAX_SINGLE_MESSAGE_TOKENS}")
+    r.suite("单条上限受约束", ok_cap, f"{MAX_SINGLE_MESSAGE_TOKENS:,}")
 
     # --- 主程序必须走 token 预算，不能退回按轮次 ---
     #
