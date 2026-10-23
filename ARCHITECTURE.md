@@ -1520,6 +1520,22 @@ API 401、网络超时、模型报错全部重试一次，**真实原因被二�
 `stream` / `not support` 等关键词），不匹配就原样抛出。
 保守起见默认返回 `False`（宁可让错误暴露）。
 
+**退回时还有两个坑**（都实测踩过）：
+
+1. **不能直接 `return`** —— `invoke` 同样会在写操作前挂起，
+   若在退回分支 return，确认流程被跳过，写操作**静默执行**。
+
+2. **`state` 可能已被污染** —— 流式抛异常前可能已经把 `[human]`
+   或 `[human, ai]` 写进 checkpoint。此时再用同一份 payload 调
+   `invoke` 会得到 `[human, human, ai]`（用户消息重复）。
+   所以退回时先看 state，已有 human 就传 `None`（继续而非重提交）。
+
+> **测试替身的陷阱**：`GenericFakeChatModel` 的默认 `_stream` 会
+> **先跑完工具再抛** `No generations found in stream`，那种情况下
+> 状态已完全污染，无法验证退回路径。
+> 真实 provider 是**一开始就抛**，所以评估集里用了一个自定义
+> `_NoStream` 替身（`_stream` 直接 `raise NotImplementedError`）。
+
 ### 16.4 项目说明自动加载（`AGENTS.md`）
 
 主流 coding agent 都会自动加载项目级说明：

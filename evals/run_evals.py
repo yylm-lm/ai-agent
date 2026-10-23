@@ -1736,6 +1736,86 @@ def eval_agent_runtime(r: Results) -> None:
         os.remove(target)
     r.suite("拒绝后不执行", ok_reject)
 
+    # --- ⑥ 主程序里确认后的续跑路径必须可用 ---
+    #
+    # 实测踩过的真 bug：`_run_turn_streaming` 在用户同意后用
+    # `Command(resume=...)` 续跑，但模块顶部**没有导入 Command**。
+    # 结果：任何写操作一旦被同意，就抛 NameError 崩掉。
+    #
+    # 评估集当时没抓到，因为确认流程的测试自己 import 了 Command。
+    # 所以这里检查**主程序模块自身**能解析到这个名字。
+    ok_cmd = hasattr(agent_mvp, "Command")
+    if not ok_cmd:
+        r.fail("agent_mvp 未导入 Command —— 同意写操作后会抛 NameError")
+    r.suite("主程序可续跑确认", ok_cmd)
+
+    # 用真实的 _run_turn_streaming 走一遍「同意 → 继续」，
+    # 而不是只在测试里自己调 Command。
+    #
+    # 注意：替身必须模拟**真实 provider 的行为** —— 不支持流式时
+    # 一开始就抛，而不是跑完工具才抛。
+    # `GenericFakeChatModel` 的默认 _stream 会先执行完再抛
+    # `No generations found in stream`，那种情况下状态已被污染，
+    # 不能用来验证退回路径（实测踩过：它导致文件没被写、确认也没问）。
+    ok_flow = False
+    flow_target = os.path.join(os.path.dirname(agent_mvp.__file__),
+                               "_eval_flow.txt")
+    if os.path.exists(flow_target):
+        os.remove(flow_target)
+
+    class _NoStream(_M):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError("streaming is not supported")
+            yield  # pragma: no cover
+
+    scripted2 = iter([
+        AIMessage("", tool_calls=[{"name": "write_file",
+                                   "args": {"path": "_eval_flow.txt",
+                                            "content": "flow"}, "id": "f1"}]),
+        AIMessage("写好了"),
+    ])
+    a2 = create_agent(
+        model=_NoStream(messages=scripted2),
+        tools=agent_mvp.create_coding_tools(),
+        middleware=[HumanInTheLoopMiddleware(interrupt_on=confirm)],
+        checkpointer=MemorySaver(),
+    )
+    cfg2 = {"configurable": {"thread_id": "flow-eval"},
+            "recursion_limit": agent_mvp.MAX_TOOL_ROUNDS}
+    import builtins as _bi
+
+    _orig_input = _bi.input
+    _orig_print = _bi.print
+    _asked = []
+
+    def _yes(prompt=""):
+        _asked.append(prompt)
+        return "y" if "放行" in str(prompt) else ""
+
+    _bi.input = _yes
+    _bi.print = lambda *a, **k: None   # 静音
+    try:
+        agent_mvp._run_turn_streaming(
+            a2, "写个文件", cfg2,
+            agent_mvp.Context(user_id="eval-flow"))
+        ok_flow = os.path.exists(flow_target)
+    except Exception as exc:  # noqa: BLE001
+        r.fail(f"同意后流程崩溃：{type(exc).__name__}: {exc}")
+    finally:
+        _bi.input = _orig_input
+        _bi.print = _orig_print
+        if os.path.exists(flow_target):
+            os.remove(flow_target)
+    if not ok_flow:
+        r.fail("同意写操作后文件未生成 —— 续跑路径不通")
+    r.suite("同意后能续跑", ok_flow)
+
+    # 退回路径必须**仍然经过确认**，不能静默执行写操作
+    ok_asked = len(_asked) >= 1
+    if not ok_asked:
+        r.fail("退回 invoke 后跳过了确认提示 —— 写操作会静默执行")
+    r.suite("退回后仍要确认", ok_asked, f"问了 {len(_asked)} 次")
+
     # --- ⑥ 关键文件完整性 ---
     #
     # 实测教训：`.env` 曾被写成 1 字节的 `x`，导致

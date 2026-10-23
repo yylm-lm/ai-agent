@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 from langgraph.prebuilt import ToolRuntime
+from langgraph.types import Command
 
 from context_manager import ContextManager, message_content, message_role
 from rolling_state import RollingStateStore, update_from_messages
@@ -1025,10 +1026,21 @@ def _run_turn_streaming(agent, question: str, config: dict,
     所以工具消息只显示一行摘要（工具名 + 关键参数），
     完整输出留给滚动状态和冷存储。
 
-    流式失败时退回 invoke
-    ---------------------
-    不同 provider 对 streaming 的支持不一致（尤其 tool_calls 增量）。
-    若流式抛异常，退回一次性 invoke，保证功能不丢。
+    三个必须小心的地方（都是实测踩过的）
+    ------------------------------------
+    1. **只有流式本身不可用才退回 invoke**
+       无条件 `except Exception` 会把 401 / 超时 / 模型报错全重试一次，
+       真实原因被二次失败掩盖。
+
+    2. **退回 invoke 后不能直接 return**
+       invoke 同样会在写操作前挂起。若在退回分支 return，
+       确认流程被跳过，写操作会**静默执行**。
+
+    3. **流式失败会污染 state，退回时必须用干净状态**
+       实测：流式抛异常前可能已经把 `[human]` 甚至 `[human, ai]`
+       写进 checkpoint。此时再用同一份 payload 调 invoke，
+       会得到 `[human, human, ai]`（用户消息重复）或直接跳过工具调用。
+       所以退回时传 `None` 让图从当前状态继续，而不是重新提交消息。
     """
     printed_any = False
     printed_newline = True
@@ -1043,80 +1055,81 @@ def _run_turn_streaming(agent, question: str, config: dict,
         print(text, end="", flush=True)
         printed_any = True
 
-    payload: dict | object = {
+    payload: object = {
         "messages": [{"role": "user", "content": question}]
     }
 
-    # 循环处理「执行 → 中断等确认 → 继续」。
-    #
-    # HumanInTheLoopMiddleware 在写操作前把图挂起（state.next 非空），
-    # 此时用 Command(resume=...) 继续。一次任务里可能多次中断
-    # （改 A 文件 → 改 B 文件），所以要用 while。
+    # 一旦确认流式不可用，本轮后续都走 invoke。
+    stream_broken = False
+
     while True:
         try:
-            interrupted = False
-            for chunk, _meta in agent.stream(
-                payload,
-                config=config,
-                context=context,
-                stream_mode="messages",
-            ):
-                mtype = getattr(chunk, "type", "")
+            if stream_broken:
+                result = agent.invoke(
+                    payload, config=config, context=context)
+                if not printed_any and result:
+                    content = result["messages"][-1].content
+                    if content:
+                        print(content)
+                        printed_any = True
+            else:
+                for chunk, _meta in agent.stream(
+                    payload,
+                    config=config,
+                    context=context,
+                    stream_mode="messages",
+                ):
+                    mtype = getattr(chunk, "type", "")
 
-                if mtype in ("ai", "AIMessageChunk", "assistant"):
-                    # 工具调用的增量：只报一次名字，不打印参数全文
-                    for tc in (getattr(chunk, "tool_calls", None) or []):
-                        name = tc.get("name") or ""
-                        if not name:
-                            continue
-                        args = tc.get("args") or {}
-                        hint = _tool_hint(name, args)
+                    if mtype in ("ai", "AIMessageChunk", "assistant"):
+                        for tc in (getattr(chunk, "tool_calls", None) or []):
+                            name = tc.get("name") or ""
+                            if not name:
+                                continue
+                            args = tc.get("args") or {}
+                            hint = _tool_hint(name, args)
+                            if not printed_newline:
+                                print()
+                                printed_newline = True
+                            print(f"  → {name}{hint}")
+                        text = chunk.content
+                        if isinstance(text, str):
+                            _emit(text)
+
+                    elif mtype in ("tool", "ToolMessage"):
+                        name = getattr(chunk, "name", "") or ""
+                        body = str(getattr(chunk, "content", "") or "")
+                        status = "失败" if _looks_like_failure(body) else "完成"
                         if not printed_newline:
                             print()
                             printed_newline = True
-                        print(f"  → {name}{hint}")
-                    text = chunk.content
-                    if isinstance(text, str):
-                        _emit(text)
-
-                elif mtype in ("tool", "ToolMessage"):
-                    # 工具结果不打印内容，只报一行状态
-                    name = getattr(chunk, "name", "") or ""
-                    body = str(getattr(chunk, "content", "") or "")
-                    status = "失败" if _looks_like_failure(body) else "完成"
-                    if not printed_newline:
-                        print()
-                        printed_newline = True
-                    label = f"{name} " if name else ""
-                    print(f"  ← {label}{status}（{len(body)} 字符）")
+                        label = f"{name} " if name else ""
+                        print(f"  ← {label}{status}（{len(body)} 字符）")
 
             if printed_any and not printed_newline:
                 print()
                 printed_newline = True
 
-        except Exception as stream_exc:
-            # **只有流式本身不可用时才退回 invoke**，不要把所有异常
-            # 都当成「provider 不支持 streaming」。
-            #
-            # 实测踩过的坑：原实现无条件 except Exception 就退回 invoke，
-            # 结果 API 401 / 网络超时 / 模型报错全都被重试一次，
-            # 真正的错误原因被掩盖，用户看到的是二次失败。
-            #
-            # 现在先判断：如果已经产出过内容（说明流式是通的），
-            # 或者异常类型是鉴权/网络/业务错误，就直接抛出。
+        except Exception as stream_exc:  # noqa: BLE001
             if printed_any or not _is_streaming_unsupported(stream_exc):
                 if not printed_newline:
                     print()
                 raise
 
-            # 到这里才认为是「流式不可用」，退回一次性调用。
             if not printed_newline:
                 print()
-            result = agent.invoke(
-                payload, config=config, context=context,
-            )
-            print(result["messages"][-1].content)
-            return
+            stream_broken = True
+
+            # 流式失败可能已污染 state。用 None 表示「从当前状态继续」，
+            # 避免重复提交用户消息。若 state 里连 human 都还没有，
+            # 说明失败发生在最开始，这时才需要重新提交 payload。
+            state_now = agent.get_state(config)
+            msgs_now = state_now.values.get("messages") or []
+            has_human = any(getattr(m, "type", "") == "human" for m in msgs_now)
+            payload = None if has_human else {
+                "messages": [{"role": "user", "content": question}]
+            }
+            continue
 
         # 图被挂起 → 有工具在等确认
         state = agent.get_state(config)
@@ -1125,11 +1138,8 @@ def _run_turn_streaming(agent, question: str, config: dict,
 
         approved = _ask_approval(state)
         if approved is None:
-            # 用户拒绝：告诉模型「被拒绝」，让它自己调整
             print("  [已拒绝，模型会收到拒绝原因]")
-            payload = Command(resume={
-                "decisions": [_reject_decision(state)],
-            })
+            payload = Command(resume={"decisions": [_reject_decision(state)]})
         else:
             payload = Command(resume={"decisions": approved})
         printed_newline = True
