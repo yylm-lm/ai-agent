@@ -39,6 +39,7 @@ from cases import (  # noqa: E402
     RETRIEVAL_NEGATIVE,
     RETRIEVAL_OVERLAP_CASES,
     RETRIEVAL_POSITIVE,
+    RETRIEVAL_RANKING,
     RETRIEVAL_VAGUE_BUT_OK,
     RETRIEVAL_WEAK_CASES,
     INJECTION_CASES,
@@ -60,6 +61,14 @@ RECALL_MAX_FALSE_POSITIVES = 0
 # 混合检索：正例召回率下限 / 反例必须全部拒答
 RETRIEVAL_MIN_RECALL = 1.0
 RETRIEVAL_MAX_FALSE_ANSWER = 0
+# 排序质量：top1 命中率下限。
+# 实测基线：有重排 7/7，无重排也是 7/7 —— 所以先设 1.0 不会误伤。
+# 将来粗排或融合方式改动，若掉到 6/7 就说明排序退化。
+RETRIEVAL_MIN_TOP1 = 1.0
+# 平均返回轮次数上限（噪音指标）。
+# 实测：有重排约 1.3，无重排约 2.4。
+# 上限取 2.6 —— 允许无重排时的当前水平，但继续恶化就报错。
+RETRIEVAL_MAX_AVG_RETURNED = 2.6
 
 GREEN = "\033[32m"
 RED = "\033[31m"
@@ -676,6 +685,47 @@ def eval_retrieval(r: Results) -> None:
     r.suite("检索召回率", recall_rate >= RETRIEVAL_MIN_RECALL,
             f"{recall_rate:.0%} ({len(RETRIEVAL_POSITIVE)-len(misses)}"
             f"/{len(RETRIEVAL_POSITIVE)})，达标线 {RETRIEVAL_MIN_RECALL:.0%}")
+
+    # --- 排序质量（top1 命中率 + 返回轮次数）---
+    #
+    # **为什么单独测**：上面的召回率只看「关键词在不在结果里」，
+    # `top_k=4` 时几乎必然成立 —— 等于没测排序。
+    # 实测：把 enable_rerank 默认改 False，112 个套件仍全绿，
+    # 说明重排的差异完全没被覆盖。
+    #
+    # 两个指标：
+    #   top1 命中率 —— 正确答案是否排第一（重排的主要价值）
+    #   平均返回轮次数 —— 噪音量（有重排约 1.3，无重排约 2.4）
+    top1_hits = 0
+    total_returned = 0
+    ranking_bad = []
+    for query, want_turn, note in RETRIEVAL_RANKING:
+        res = store.retrieve_turns("t", query, top_k=4)
+        total_returned += len(res)
+        if not res:
+            ranking_bad.append(f"{query!r} 无结果（{note}）")
+            continue
+        got_turn = res[0]["turn_index"]
+        if got_turn == want_turn:
+            top1_hits += 1
+        else:
+            ranking_bad.append(
+                f"{query!r} top1 是第 {got_turn} 轮，期望第 {want_turn} 轮"
+                f"（{note}）")
+    top1_rate = top1_hits / max(len(RETRIEVAL_RANKING), 1)
+    avg_returned = total_returned / max(len(RETRIEVAL_RANKING), 1)
+    for m in ranking_bad:
+        r.fail(m)
+    r.suite("排序 top1 命中率", top1_rate >= RETRIEVAL_MIN_TOP1,
+            f"{top1_rate:.0%} ({top1_hits}/{len(RETRIEVAL_RANKING)})"
+            f"，达标线 {RETRIEVAL_MIN_TOP1:.0%}")
+
+    # 噪音指标：返回轮次数不能明显高于有重排时的水平
+    ok_noise = avg_returned <= RETRIEVAL_MAX_AVG_RETURNED
+    if not ok_noise:
+        r.fail(f"平均返回 {avg_returned:.1f} 轮，超过上限 "
+               f"{RETRIEVAL_MAX_AVG_RETURNED}（噪音过多）")
+    r.suite("返回轮次数（噪音）", ok_noise, f"平均 {avg_returned:.1f} 轮")
 
     # --- 无关查询无结果 ---
     false_hits = []
