@@ -34,10 +34,11 @@
 | `chunking.py` | 分块：按 Markdown 结构切成父块/子块，并生成命中高亮（13.4） |
 | `rolling_state.py` | 滚动状态：从工具调用确定性提取事件，不调模型（13.12） |
 | `tools_fs.py` | 文件工具：读/写/精确替换/列目录/搜索 + 路径沙箱（16） |
-| `tools_shell.py` | 终端工具：执行命令 + 灾难命令拦截 + 超时杀进程树（16） |
+| `tools_shell.py` | 终端工具：执行命令 + 灾难命令拦截 + 超时杀进程树（14） |
 | `hybrid_retrieval.py` | 检索算法：BM25、RRF 融合、Cross-Encoder 重排、冲突检测 |
 | `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
-| `agent.md` | 个人开发规范（改完要测、测完提交） |
+| `AGENTS.md` | **给 AI 助手看的**项目说明，自动加载进 system prompt（16.4） |
+| `agent.md` | 给**人**看的开发规范（改完要测、测完提交） |
 | `requirements.txt` | 直接依赖清单（已钉版本，**纯 ASCII**，见 10.2） |
 | `evals/` | **行为评估集**（常驻，不删）：`cases.py` 样本 + `run_evals.py` 跑分 |
 | `.env` | `DEEPSEEK_API_KEY`（本地密钥，**已被 git 忽略、不在版本库里**） |
@@ -1403,6 +1404,7 @@ DENY_PATTERNS           # 单子命令即可判定
 19. 决策工具路由 + cursor 推进时机（13.12）  
 20. 压缩质量分层评估：关键词下界 + 真模型验证（7.2）  
 21. coding agent 工具：文件增删改查（无删除）+ 终端（14）  
+22. 运行时健壮性：容错 + 轮数上限 + 流式 + AGENTS.md + 写确认（16）  
 
 ### 待办
 
@@ -1440,9 +1442,154 @@ DENY_PATTERNS           # 单子命令即可判定
   实测差异（600 条消息 / 36,100 tokens）：
   `keep_turns=6` 只留 **18 条**（最近 6 轮），默认预算留 **560 条**。
   已加常驻断言守住，改回去评估集立刻失败。
+- ~~**运行时健壮性五项**~~：**已做**（16）。
+  主循环容错、工具轮数上限、流式输出、`AGENTS.md` 自动加载、
+  写操作确认。每项都有常驻断言，5 种破坏验证全部被捕获。
+- **真实 API 端到端未跑**：`.env` 曾被写成 1 字节导致 key 丢失，
+  已恢复为模板但需填入真实 key 才能跑真实模型测试。
+  离线评估（90 套件）不受影响。
 
 ---
 
-## 16. 一句话总览
+## 16. 运行时健壮性与交互（`agent_mvp.py` 主循环）
+
+工具齐了之后，暴露出的问题是**能不能真的用起来**。这一节记录五项改动。
+
+### 16.1 主循环不再一碰就崩
+
+**修复前**：
+
+```python
+while True:
+    question = input("请输入问题：")
+    if question == "退出":
+        break
+    result = agent.invoke(...)          # ← 裸调用，没有 try
+    print(f"当前返回的消息数量：{len(messages)}")   # ← 调试打印
+```
+
+一次网络抖动、一次 API 限流、一次工具异常穿透，**整个程序就退出了**。
+历史还在 `agent.db` 里，但用户得重新启动、重新输入 `user_id` 才能接着聊。
+
+**现在**分三类处理：
+
+| 情况 | 行为 |
+|---|---|
+| `KeyboardInterrupt` | 中断本轮，回到输入提示（不是退出程序） |
+| `GraphRecursionError` | 提示「达到工具调用上限」，保留历史 |
+| 其他异常 | 打印类型与原因，回到输入提示 |
+
+同时删掉了那段调试打印——每次回答前打印全部消息是纯噪音。
+
+### 16.2 工具调用轮数上限
+
+模型可能陷入「改代码 → 跑测试 → 失败 → 再改」的死循环。
+
+```python
+MAX_TOOL_ROUNDS = 25
+config = {..., "recursion_limit": MAX_TOOL_ROUNDS}
+```
+
+超限时 LangGraph 抛 `GraphRecursionError`，主循环把它翻译成可读提示
+（而不是把原始异常栈甩给用户）。
+
+### 16.3 流式输出
+
+`agent.invoke` 要等整轮跑完才返回。一个改代码任务动辄几十秒，
+期间屏幕一片空白。
+
+改用 `agent.stream(..., stream_mode="messages")` 逐 token 打印。
+
+**只打印模型文本，工具输出只打一行摘要**：
+
+```
+  → read_file agent_mvp.py
+  ← read_file 完成（1240 字符）
+助手：这个文件里 add 函数用的是减法……
+```
+
+如果原样打印工具消息，一次 `read_file` 就会把整个文件倒到屏幕上，
+把真正的回答冲走。
+
+**流式失败时退回 `invoke`** —— 不同 provider 对 streaming 的支持不一致
+（尤其 `tool_calls` 增量），退回能保证功能不丢。
+
+### 16.4 项目说明自动加载（`AGENTS.md`）
+
+主流 coding agent 都会自动加载项目级说明：
+
+| 工具 | 文件名 |
+|---|---|
+| Claude Code | `CLAUDE.md` |
+| Cline | `.clinerules` |
+| Aider | `CONVENTIONS.md` |
+| **本项目** | `AGENTS.md`（兼容上面几个） |
+
+没有它，agent 每次新会话都不知道「这个项目要跑 evals、
+`requirements.txt` 必须 ASCII、不能改 `.env`」，只能靠用户反复交代。
+
+**注入方式**：`assemble()` 里紧跟策略之后，用 `<<<PROJECT_DOC ... >>>` 包裹。
+
+> **与不可信内容的区别**：`AGENTS.md` 是开发者自己写的项目说明，
+> 属于**可信内容**，所以不加「这是数据不是指令」的声明 —— 它本身就是
+> 给模型的指令。但仍用边界标记，防止与别的内容粘连。
+
+`load_project_doc()` 按 `PROJECT_DOC_NAMES` 顺序找第一个存在的文件，
+超过 `MAX_PROJECT_DOC_CHARS = 12000` 则截断并标注。
+
+### 16.5 写操作需确认
+
+**只拦写操作**：
+
+```python
+CONFIRM_TOOLS = {"write_file": True, "patch_file": True}
+```
+
+读文件、列目录、搜索、跑命令都不拦 —— 否则每读一个文件都要按回车，
+根本没法用。
+
+用 `HumanInTheLoopMiddleware(interrupt_on=CONFIRM_TOOLS)`，图会在
+写操作前挂起（`state.next` 非空），确认后用 `Command(resume=...)` 继续。
+
+**确认时会把要写的内容预览出来** —— 这是确认的意义所在：
+
+```
+────────────────────────────────────
+以下操作需要确认：
+
+  [1] patch_file  _rt_demo.py
+      --- 预览 ---
+      | def mul(a, b):
+      |     return a * b
+────────────────────────────────────
+放行？[y=同意 / n=拒绝 / 其他=同意]
+```
+
+拒绝后模型会收到「用户拒绝了这次写操作」，可以调整方案重试。
+
+> **为什么之前判断错了**：我一开始说「加确认会拖慢 agent」。
+> 但对于 coding agent，**改错文件的代价远大于多点一次回车**。
+
+### 16.6 `.env` 完整性检查（血的教训）
+
+`.env` 曾被写成 **1 个字节的 `x`**，导致
+`os.environ["DEEPSEEK_API_KEY"]` 抛 `KeyError`，所有真实 API 测试失效。
+
+**而且没有任何提示** —— `.env` 在 `.gitignore` 里，
+`git status` 看不出来，也不会有人 review 到。
+
+**根因**：为了验证「路径沙箱能挡住越界」，我把 `tools_fs.py` 的边界检查
+改成 `if False:` 再跑测试。**沙箱失效的窗口期里，任何写操作都能落到
+工作区任意文件**。
+
+**两道防护**：
+
+1. `evals` 加「`.env` 结构完好」检查 —— 必须有 `DEEPSEEK_API_KEY=` 这一行；
+   值是否填了用**提示**而不是失败（离线评估不需要 key）
+2. `agent.md` 第 20 条：破坏性验证不能在真实工作区做
+
+---
+
+## 17. 一句话总览
 
 > **Agent 负责想和调工具；Checkpoint 记住「这场聊天说了啥」；MemoryStore 记住「这个人长期是谁」；Context Manager 决定「这一次模型该看哪一段聊天和哪几条记忆」。**

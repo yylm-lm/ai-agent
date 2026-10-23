@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -60,7 +61,51 @@ DATA_NOTICE = (
 
 # 边界标记名。内容里若出现同名标记，会被 _sanitize 去掉尖括号，
 # 防止伪造闭合、逃逸到边界外。
-_BOUNDARY_TAGS = ("EARLIER_CONTEXT", "HISTORY_TURN", "MEMORY", "ROLLING_STATE")
+_BOUNDARY_TAGS = (
+    "EARLIER_CONTEXT", "HISTORY_TURN", "MEMORY", "ROLLING_STATE",
+    "PROJECT_DOC",
+)
+
+# 项目说明文件（AGENTS.md）的文件名，按优先级排列。
+#
+# 为什么需要：主流 coding agent 都会自动加载项目级说明
+#   Claude Code -> CLAUDE.md
+#   Cline       -> .clinerules
+#   Aider       -> CONVENTIONS.md
+# 没有它，agent 每次新会话都不知道「这个项目要跑 evals、requirements 必须
+# ASCII、不能改 .env」，只能靠用户反复交代。
+PROJECT_DOC_NAMES = ("AGENTS.md", "CLAUDE.md", ".clinerules", "CONVENTIONS.md")
+
+# 项目说明的字符上限。它每次都进 system prompt，太长会挤占热窗口预算。
+MAX_PROJECT_DOC_CHARS = 12_000
+
+
+def load_project_doc(root: str | None = None) -> str:
+    """读取项目根目录下的说明文件（AGENTS.md 等）。
+
+    返回空字符串表示没有该文件 —— 这不是错误，只是没配置。
+
+    安全：只读固定文件名，不接受任意路径；大小超限则截断并标注，
+    避免一个巨大的说明文件把 system prompt 撑爆。
+    """
+    base = root or os.path.dirname(os.path.abspath(__file__))
+    for name in PROJECT_DOC_NAMES:
+        path = os.path.join(base, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        text = text.strip()
+        if not text:
+            continue
+        if len(text) > MAX_PROJECT_DOC_CHARS:
+            text = (text[:MAX_PROJECT_DOC_CHARS]
+                    + f"\n\n[…项目说明已截断，原文 {len(text):,} 字符]")
+        return text
+    return ""
 
 # 召回时忽略过于泛化的词，减少误匹配
 STOP_TOKENS = {
@@ -666,8 +711,9 @@ class ContextManager:
         earlier_context: str = "",
         retrieved: list[dict] | None = None,
         rolling_state: str = "",
+        project_doc: str = "",
     ) -> str:
-        """组装 system：策略 + 滚动状态 + 早期摘要 + 检索历史 + 当前任务 + 记忆。
+        """组装 system：策略 + 项目说明 + 滚动状态 + 摘要 + 检索 + 当前任务 + 记忆。
 
         **注入防护**：`earlier_context` / `retrieved` / `memories` / `rolling_state`
         都可能来自不可信来源。它们**原样拼进 system prompt**，若不隔离，
@@ -680,8 +726,21 @@ class ContextManager:
 
         这不是万无一失的防御（LLM 没有硬边界），但能显著降低成功率，
         并让模型有明确依据拒绝执行其中的指令。
+
+        `project_doc`（AGENTS.md）单独处理：它是**开发者自己写的项目说明**，
+        属于可信内容，所以不加「这是数据不是指令」的声明 —— 它本身就是
+        给模型的指令。但仍用边界标记，防止它与别的内容粘连。
         """
         lines = [system_policy.strip(), ""]
+
+        # 项目说明紧跟策略：它描述「这个项目怎么改」，
+        # 是模型每次动手前都该知道的上下文。
+        if project_doc:
+            lines += [
+                "## Project Instructions (AGENTS.md)",
+                f"<<<PROJECT_DOC\n{_sanitize(project_doc)}\nPROJECT_DOC>>>",
+                "",
+            ]
 
         # 滚动状态放最前：它回答「这个会话进行到哪儿了」，
         # 比历史细节更常被需要。内容由工具调用确定性提取，
@@ -858,12 +917,18 @@ class ContextManager:
         cold_store: Any = None,
         retrieve_top_k: int = 3,
         rolling_state_store: Any = None,
+        project_doc: str | None = None,
     ) -> dict[str, Any]:
         """一次完成：生成视图（压缩/裁剪）+ 召回 + 冷存储检索 + 组装。
 
         `cold_store` 提供时，会按当前问题检索历史原文（父子块检索），
         结果以整轮形式注入 system 的 `## Retrieved History`。
+
+        `project_doc` 为 None 时自动读项目根目录的 `AGENTS.md`（见
+        `load_project_doc`）；传空字符串表示显式禁用。
         """
+        if project_doc is None:
+            project_doc = load_project_doc()
         query = latest_user_query(messages)
         view = self.build_view(messages, thread_id=thread_id, summarize=summarize)
         view_messages = view["messages"]
@@ -926,6 +991,7 @@ class ContextManager:
             earlier_context=view["summary"],
             retrieved=retrieved,
             rolling_state=rolling,
+            project_doc=project_doc,
         )
         return {
             "messages": view_messages,

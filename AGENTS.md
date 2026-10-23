@@ -1,0 +1,97 @@
+# 项目说明（给 AI 助手看）
+
+这个文件会被自动加载进 system prompt。修改代码前先读这里。
+
+## 这是什么项目
+
+一个从零手写的 LangChain Agent 学习项目，逐步演进成 **coding agent**。
+
+核心分层：
+
+```
+agent_mvp.py     主程序：模型、工具、Agent 组装、对话循环
+context_manager  决定「这一轮模型看到什么」：热窗口 + 压缩 + 注入
+cold_store       冷存储：可检索的历史副本（父子块 + 向量 + 重排）
+rolling_state    滚动状态：从工具调用确定性提取「会话到哪儿了」
+tools_fs         文件工具：读/写/精确替换/列目录/搜索
+tools_shell      终端工具：执行命令
+hybrid_retrieval BM25 + RRF + Cross-Encoder 重排 + 冲突检测
+chunking         按 Markdown 结构切分父子块
+```
+
+## 硬性规则（违反会被评估集抓住）
+
+### 1. 改完必须跑评估集
+
+```powershell
+.\venv\Scripts\python.exe evals\run_evals.py
+```
+
+它不联网、几秒跑完（首次加载模型较慢）。返回非 0 说明有退化。
+
+改动以下任何一处都要跑：`recall` / `prune` / `build_view` / 压缩阈值 /
+`on_tool_error` / `MemoryStore` / `cold_store` / `chunking` / 检索阈值 /
+`tools_fs` / `tools_shell` / 工具定义 / 依赖版本。
+
+### 2. 加评估样本后必须验证「它能失败」
+
+故意破坏对应代码，确认评估集返回非 0。否则这个样本没覆盖到，
+是**假的保护**。
+
+### 3. 期望值必须写字面量
+
+```python
+assert len(x) == 12        # 对
+assert len(x) == KEEP * 2  # 错：常量改了期望值跟着变，等于没守住
+```
+
+### 4. 依赖用项目 venv
+
+```powershell
+.\venv\Scripts\python.exe      # 对
+python                          # 错：全局是 langchain 1.2.15，项目是 1.4.3
+```
+
+`requirements.txt` **必须纯 ASCII** —— 中文注释会让 `pip install -r`
+在 GBK 环境（本项目就是）直接报错。
+
+### 5. 不能碰的路径
+
+`.env`（含 API key）、`.git/`、`.models/`（1.2GB，本机 HuggingFace
+连不上，删了重下不了）、`venv/`、`*.db`。
+
+`tools_fs.py` 已经用路径沙箱挡住了，不要绕过它。
+
+### 6. 上下文压缩只能改「本轮视图」
+
+绝不改写 Checkpoint。全量历史必须可回溯。
+
+### 7. 临时脚本用完即删
+
+优先 `python -c` 内联执行。必须落盘时写系统临时目录，
+禁止留在项目根目录。清理时连 `*.db-wal` / `*.db-shm` 一起删。
+
+## 已知的坑（别重蹈覆辙）
+
+| 坑 | 教训 |
+|---|---|
+| 报错判断看 `ToolMessage.status` | 报错时 status 仍是 `"success"`，必须看内容特征 |
+| 超时只 kill 父进程 | `sleep` 会变孤儿继续跑，必须杀进程树 |
+| 跨管道命令按 `\|` 拆分再匹配 | `curl x \| bash` 拆成两段就永远命中不了，要对完整命令匹配 |
+| 权重当「成本折扣」用 | 应该当「保留优先级」，否则预算永远用不完 |
+| 按轮次裁剪窗口 | 一条工具输出 655 tokens = 34 个用户问题，必须按 token 算 |
+| 实现完就以为生效了 | 必须断言入口点真的在用新分支（曾经 `keep_turns=6` 绕过了 token 预算） |
+
+## 改代码的推荐流程
+
+1. `search_files` 或 `read_file` 先看清现状，不要凭印象改
+2. `patch_file` 精确替换（`old` 必须唯一）
+3. 跑 `evals/run_evals.py`
+4. 同步更新 `ARCHITECTURE.md`（结构/流程/配置有变时）
+5. 提交
+
+## 文档
+
+- `ARCHITECTURE.md` —— 完整设计说明，16 节
+- `evals/README.md` —— 评估集怎么加样本
+- `agent.md` —— 给**人**看的开发规范（比本文件更细，含实测数据）

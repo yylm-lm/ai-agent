@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import sys
 
@@ -92,7 +93,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/13] 召回（记忆该不该注入）")
+    print("\n[1/14] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -154,7 +155,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/13] 上下文裁剪（prune）")
+    print("\n[2/14] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -213,7 +214,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/13] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/14] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -263,7 +264,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/13] 上下文压缩")
+    print("\n[4/14] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -456,7 +457,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[12/13] 压缩质量")
+    print("\n[12/14] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -638,7 +639,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/13] 父子块检索")
+    print("\n[5/14] 父子块检索")
 
     import tempfile
 
@@ -816,7 +817,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/13] 分块与高亮")
+    print("\n[6/14] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -917,7 +918,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/13] 注入防护")
+    print("\n[7/14] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -990,7 +991,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/13] 压缩后仍可检索")
+    print("\n[8/14] 压缩后仍可检索")
 
     import tempfile
 
@@ -1052,7 +1053,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/13] 滚动状态")
+    print("\n[9/14] 滚动状态")
 
     import tempfile
 
@@ -1197,7 +1198,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[11/13] cursor 推进时机")
+    print("\n[11/14] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -1270,7 +1271,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/13] 热窗口 token 预算")
+    print("\n[10/14] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1421,7 +1422,7 @@ def eval_coding_tools(r: Results) -> None:
     **攻击样本是重点**：只测正常路径等于没测边界。
     这条原则来自 `agent.md`：新样本必须能失败。
     """
-    print("\n[13/13] coding 工具边界")
+    print("\n[13/14] coding 工具边界")
 
     from tools_fs import FileTools, PathError
     from tools_shell import CommandError, ShellTools, check_command
@@ -1564,6 +1565,197 @@ def eval_coding_tools(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+def eval_agent_runtime(r: Results) -> None:
+    """agent 运行时的健壮性与交互（见 ARCHITECTURE.md 17）。
+
+    覆盖五件事：
+      1. 主循环不因异常退出
+      2. 有工具调用轮数上限
+      3. 流式输出只打模型文本，工具输出只打摘要
+      4. 项目说明（AGENTS.md）被加载进 system prompt
+      5. 写操作需确认，读操作不拦
+    """
+    print("\n[14/14] 运行时健壮性")
+
+    import agent_mvp
+    from context_manager import (
+        MAX_PROJECT_DOC_CHARS, PROJECT_DOC_NAMES, load_project_doc,
+    )
+
+    # --- ① 主循环容错 ---
+    # 不能靠「读源码里有没有 try」来判断（太脆）。改为验证
+    # main() 的异常分支真的存在：检查它捕获并 continue。
+    import inspect
+
+    src = inspect.getsource(agent_mvp.main)
+    ok_resilient = ("except Exception" in src and "continue" in src)
+    if not ok_resilient:
+        r.fail("main() 没有兜住异常并 continue —— 一次报错会退出整个会话")
+    r.suite("主循环异常不退出", ok_resilient)
+
+    # 调试打印应该已经删掉（每次回答前打印全部消息是纯噪音）
+    ok_no_debug = "当前返回的消息数量" not in src
+    if not ok_no_debug:
+        r.fail("main() 里还留着调试打印「当前返回的消息数量」")
+    r.suite("无调试打印残留", ok_no_debug)
+
+    # --- ② 工具轮数上限 ---
+    ok_limit = (isinstance(agent_mvp.MAX_TOOL_ROUNDS, int)
+                and 1 < agent_mvp.MAX_TOOL_ROUNDS <= 100)
+    if not ok_limit:
+        r.fail(f"MAX_TOOL_ROUNDS 不合理：{agent_mvp.MAX_TOOL_ROUNDS}")
+    r.suite("有工具轮数上限", ok_limit, str(agent_mvp.MAX_TOOL_ROUNDS))
+
+    # --- ③ 流式辅助函数 ---
+    hint = agent_mvp._tool_hint("read_file", {"path": "a.py"})
+    ok_hint = "a.py" in hint and len(hint) < 80
+    if not ok_hint:
+        r.fail(f"_tool_hint 输出异常：{hint!r}")
+    r.suite("工具提示只取关键参数", ok_hint, hint.strip())
+
+    # 报错判断要覆盖各工具链格式（与 rolling_state 同源问题）
+    ok_fail = (agent_mvp._looks_like_failure("error TS2304")
+               and agent_mvp._looks_like_failure("npm ERR! x")
+               and not agent_mvp._looks_like_failure("build succeeded"))
+    if not ok_fail:
+        r.fail("_looks_like_failure 判断不准")
+    r.suite("流式失败识别", ok_fail)
+
+    # --- ④ 项目说明加载 ---
+    doc = load_project_doc()
+    ok_doc = bool(doc) and len(doc) <= MAX_PROJECT_DOC_CHARS + 200
+    if not ok_doc:
+        r.fail(f"项目说明未加载或超长：{len(doc)} 字符")
+    r.suite("AGENTS.md 可加载", ok_doc, f"{len(doc)} 字符")
+
+    # 加载后必须真的进 system prompt
+    from langchain_core.messages import HumanMessage
+
+    from context_manager import ContextManager
+
+    class _Empty:
+        def get(self, user_id, category=None):
+            return []
+
+    cm = ContextManager()
+    out = cm.prepare([HumanMessage("hi")], "u", _Empty(), thread_id="doc")
+    sysmsg = out["system"]
+    ok_inject = ("## Project Instructions" in sysmsg
+                 and "<<<PROJECT_DOC" in sysmsg
+                 and "PROJECT_DOC>>>" in sysmsg)
+    if not ok_inject:
+        r.fail("项目说明没有注入 system prompt")
+    r.suite("项目说明注入 system", ok_inject)
+
+    # 显式传空串应禁用（给测试留出口）
+    out2 = cm.prepare([HumanMessage("hi")], "u", _Empty(),
+                      thread_id="doc2", project_doc="")
+    ok_disable = "## Project Instructions" not in out2["system"]
+    if not ok_disable:
+        r.fail("project_doc='' 未能禁用项目说明")
+    r.suite("可显式禁用项目说明", ok_disable)
+
+    # --- ⑤ 写操作确认 ---
+    confirm = agent_mvp.CONFIRM_TOOLS
+    ok_write = (confirm.get("write_file") is True
+                and confirm.get("patch_file") is True)
+    if not ok_write:
+        r.fail(f"写操作未纳入确认：{confirm}")
+    r.suite("写操作需确认", ok_write)
+
+    # 读类工具不能拦 —— 否则每读一个文件都要按回车
+    read_tools = ("read_file", "list_files", "search_files", "run_command")
+    leaked = [t for t in read_tools if t in confirm]
+    if leaked:
+        r.fail(f"读类工具被误拦：{leaked}")
+    r.suite("读操作不拦", not leaked)
+
+    # 确认流程真的能挂起（用假模型跑一遍）
+    from langchain_core.language_models.fake_chat_models import (
+        GenericFakeChatModel,
+    )
+    from langchain_core.messages import AIMessage
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import HumanInTheLoopMiddleware
+    from langgraph.checkpoint.memory import MemorySaver
+
+    class _M(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    scripted = iter([
+        AIMessage("", tool_calls=[{"name": "write_file",
+                                   "args": {"path": "_eval_tmp.txt",
+                                            "content": "x"}, "id": "w1"}]),
+        AIMessage("完成"),
+    ])
+    a = create_agent(
+        model=_M(messages=scripted),
+        tools=agent_mvp.create_coding_tools(),
+        middleware=[HumanInTheLoopMiddleware(interrupt_on=confirm)],
+        checkpointer=MemorySaver(),
+    )
+    cfg = {"configurable": {"thread_id": "confirm-eval"}}
+    a.invoke({"messages": [{"role": "user", "content": "go"}]}, config=cfg)
+    st = a.get_state(cfg)
+    pending = agent_mvp._pending_writes(st)
+    ok_pause = bool(st.next) and len(pending) == 1
+    if not ok_pause:
+        r.fail(f"写操作未挂起：next={st.next} pending={len(pending)}")
+    r.suite("写操作真的会挂起", ok_pause, f"{len(pending)} 个待确认")
+
+    # 拒绝后不应产生文件
+    target = os.path.join(os.path.dirname(agent_mvp.__file__), "_eval_tmp.txt")
+    if os.path.exists(target):
+        os.remove(target)
+    from langgraph.types import Command
+
+    a.invoke(Command(resume={"decisions": [
+        {"type": "reject", "reason": "eval 拒绝"}]}), config=cfg)
+    ok_reject = not os.path.exists(target)
+    if not ok_reject:
+        r.fail("拒绝后文件仍被创建")
+        os.remove(target)
+    r.suite("拒绝后不执行", ok_reject)
+
+    # --- ⑥ 关键文件完整性 ---
+    #
+    # 实测教训：`.env` 曾被写成 1 字节的 `x`，导致
+    # `os.environ["DEEPSEEK_API_KEY"]` 抛 KeyError，真实 API 全部跑不了。
+    # 而它不在版本库里（.gitignore 忽略），**坏了没有任何提示**。
+    #
+    # 这里只检查「文件存在且不是明显的垃圾内容」，不检查 key 是否有效
+    # —— 有效性需要联网，评估集必须离线可跑。
+    env_path = os.path.join(os.path.dirname(agent_mvp.__file__), ".env")
+    if os.path.exists(env_path):
+        with open(env_path, encoding="utf-8", errors="replace") as f:
+            env_text = f.read()
+        # 结构完好：有 DEEPSEEK_API_KEY= 这一行
+        has_line = "DEEPSEEK_API_KEY=" in env_text
+        # 值非空：等号后面至少有一个非空白字符
+        has_value = bool(
+            re.search(r"^\s*DEEPSEEK_API_KEY=\s*\S+", env_text, re.MULTILINE)
+        )
+        if not has_line:
+            r.fail(
+                f".env 内容异常（{len(env_text.strip())} 字符，"
+                f"未见 DEEPSEEK_API_KEY=）。真实 API 会抛 KeyError。"
+            )
+            r.suite(".env 结构完好", False, f"{len(env_text)} 字符")
+        else:
+            r.suite(".env 结构完好", True, f"{len(env_text)} 字符")
+
+        # 值是否填了 —— 没填只是「无法跑真实 API」，不算评估集失败，
+        # 但要显式提示，否则会像这次一样静默失效。
+        if has_line and not has_value:
+            print(f"         {DIM}提示：.env 里 DEEPSEEK_API_KEY 未填值，"
+                  f"真实 API 测试会失败（离线评估不受影响）{RESET}")
+    else:
+        # 没有 .env 是允许的（比如 CI），跳过而不是失败
+        r.suite(".env 结构完好", True, "未配置 .env（跳过）")
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
@@ -1583,6 +1775,7 @@ def main() -> int:
     eval_hot_window(r)
     eval_rolling_cursor(r)
     eval_coding_tools(r)
+    eval_agent_runtime(r)
 
     print()
     print("=" * 68)

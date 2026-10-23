@@ -2,6 +2,7 @@ from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    HumanInTheLoopMiddleware,
     ToolErrorMiddleware,
     after_model,
     wrap_model_call,
@@ -32,6 +33,30 @@ MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 # 按轮次裁剪对「一句『好的』(8 tokens)」和「一条工具长输出 (655 tokens)」
 # 一视同仁，这正是 7.3 要解决的问题。
 context_manager = ContextManager(max_related_per_category=5)
+
+# 单轮对话里最多允许几轮「模型 → 工具 → 模型」。
+#
+# 为什么必须有上限：模型可能陷入
+#     改代码 → 跑测试 → 失败 → 再改 → 再失败 …
+# 的死循环。LangGraph 的默认递归上限（25）会把这种情况变成
+# GraphRecursionError，但错误信息对用户不可读。
+#
+# 这里显式设一个值，并在 main() 里把该异常翻译成「达到工具调用上限」。
+# 25 是主流 coding agent 的常见量级（Claude Code / Cline 同数量级）。
+# 需要人工确认的工具。
+#
+# 只拦**写操作**：读文件、列目录、搜索、跑命令都不拦
+# —— 否则每读一个文件都要按一次回车，根本没法用。
+#
+# 为什么写操作要拦：改错文件的代价远大于多点一次回车。
+# 主流 coding agent 都是这个策略（Claude Code 的 Edit/Write 要批准，
+# Read/Grep 不用）。
+CONFIRM_TOOLS = {
+    "write_file": True,
+    "patch_file": True,
+}
+
+MAX_TOOL_ROUNDS = 25
 
 
 def make_thread_id(user_id: str, session_id: str) -> str:
@@ -924,6 +949,9 @@ def main() -> None:
                 cold_store=cold_store,
                 rolling_state_store=rolling_state_store,
             ),
+            # 写操作前暂停，等用户确认。只拦 write_file / patch_file，
+            # 读类工具直接执行（见 CONFIRM_TOOLS 的说明）。
+            HumanInTheLoopMiddleware(interrupt_on=CONFIRM_TOOLS),
             ToolErrorMiddleware(on_error=on_tool_error),
         ],
         checkpointer=checkpointer,
@@ -933,37 +961,246 @@ def main() -> None:
     config = {
         "configurable": {
             "thread_id": make_thread_id(user_id, session_id),
-        }
+        },
+        # 工具调用轮数上限，防止「改-跑-失败-再改」死循环。
+        # 触发时抛 GraphRecursionError，main() 会翻译成可读提示。
+        "recursion_limit": MAX_TOOL_ROUNDS,
     }
     context = Context(user_id=user_id)
 
     while True:
-        question = input("请输入问题：")
-        if question == "退出":
+        try:
+            question = input("请输入问题：")
+        except (EOFError, KeyboardInterrupt):
+            print("\n再见。")
             break
 
-        result = agent.invoke(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": question,
-                    }
-                ]
-            },
-            config=config,
-            context=context,
-        )
-        messages = result["messages"]
+        if question.strip() in ("退出", "exit", "quit"):
+            break
+        if not question.strip():
+            continue
 
-        print(f"当前返回的消息数量：{len(messages)}")
-        for i, message in enumerate(messages):
-            print(
-                i,
-                message.type,
-                str(message.content)[:100],
+        # **不要在这里崩掉整个会话**。
+        #
+        # 修复前这里是裸调用：一次网络抖动、一次 API 限流、
+        # 一次工具异常穿透，整个程序就退出了 —— 历史还在 agent.db 里，
+        # 但用户得重新启动、重新输入 user_id 才能接着聊。
+        #
+        # 现在分三类处理：
+        #   Ctrl+C      → 中断本轮，回到输入提示（不是退出程序）
+        #   GraphRecursionError → 工具循环太多，提示并保留历史
+        #   其他异常    → 打印原因，回到输入提示
+        try:
+            _run_turn_streaming(agent, question, config, context)
+        except KeyboardInterrupt:
+            print("\n[已中断本轮] 历史已保留，可以继续提问。")
+            continue
+        except Exception as exc:  # noqa: BLE001 - 顶层必须兜住
+            name = type(exc).__name__
+            if "Recursion" in name or "recursion" in str(exc).lower():
+                print(
+                    f"\n[达到工具调用上限 {MAX_TOOL_ROUNDS} 轮] "
+                    f"本轮已停止。历史已保留。\n"
+                    f"建议把任务拆小一点，或直接说明要改哪个文件。"
+                )
+            else:
+                print(f"\n[本轮出错] {name}: {exc}")
+                print("历史已保留，可以重试或换个说法。")
+            continue
+
+
+def _run_turn_streaming(agent, question: str, config: dict,
+                        context: "Context") -> None:
+    """流式跑一轮：模型文本逐 token 打印，工具调用打单行摘要。
+
+    为什么需要流式
+    --------------
+    `agent.invoke` 要等整轮（可能包含多次工具调用）全部跑完才返回。
+    一个改代码任务动辄几十秒，期间屏幕一片空白，用户不知道它在干什么。
+
+    **只打印模型文本，不打印工具输出**
+    ----------------------------------
+    `stream_mode="messages"` 会同时吐出工具消息。如果原样打印，
+    一次 `read_file` 就会把整个文件倒到屏幕上，把真正的回答冲走。
+    所以工具消息只显示一行摘要（工具名 + 关键参数），
+    完整输出留给滚动状态和冷存储。
+
+    流式失败时退回 invoke
+    ---------------------
+    不同 provider 对 streaming 的支持不一致（尤其 tool_calls 增量）。
+    若流式抛异常，退回一次性 invoke，保证功能不丢。
+    """
+    printed_any = False
+    printed_newline = True
+
+    def _emit(text: str) -> None:
+        nonlocal printed_any, printed_newline
+        if not text:
+            return
+        if printed_newline:
+            print("助手：", end="", flush=True)
+            printed_newline = False
+        print(text, end="", flush=True)
+        printed_any = True
+
+    payload: dict | object = {
+        "messages": [{"role": "user", "content": question}]
+    }
+
+    # 循环处理「执行 → 中断等确认 → 继续」。
+    #
+    # HumanInTheLoopMiddleware 在写操作前把图挂起（state.next 非空），
+    # 此时用 Command(resume=...) 继续。一次任务里可能多次中断
+    # （改 A 文件 → 改 B 文件），所以要用 while。
+    while True:
+        try:
+            interrupted = False
+            for chunk, _meta in agent.stream(
+                payload,
+                config=config,
+                context=context,
+                stream_mode="messages",
+            ):
+                mtype = getattr(chunk, "type", "")
+
+                if mtype in ("ai", "AIMessageChunk", "assistant"):
+                    # 工具调用的增量：只报一次名字，不打印参数全文
+                    for tc in (getattr(chunk, "tool_calls", None) or []):
+                        name = tc.get("name") or ""
+                        if not name:
+                            continue
+                        args = tc.get("args") or {}
+                        hint = _tool_hint(name, args)
+                        if not printed_newline:
+                            print()
+                            printed_newline = True
+                        print(f"  → {name}{hint}")
+                    text = chunk.content
+                    if isinstance(text, str):
+                        _emit(text)
+
+                elif mtype in ("tool", "ToolMessage"):
+                    # 工具结果不打印内容，只报一行状态
+                    name = getattr(chunk, "name", "") or ""
+                    body = str(getattr(chunk, "content", "") or "")
+                    status = "失败" if _looks_like_failure(body) else "完成"
+                    if not printed_newline:
+                        print()
+                        printed_newline = True
+                    label = f"{name} " if name else ""
+                    print(f"  ← {label}{status}（{len(body)} 字符）")
+
+            if printed_any and not printed_newline:
+                print()
+                printed_newline = True
+
+        except Exception:
+            # 流式不可用（provider 不支持 / tool_call 增量异常）→ 退回一次性调用。
+            if not printed_newline:
+                print()
+            result = agent.invoke(
+                payload, config=config, context=context,
             )
-        print(result["messages"][-1].content)
+            print(result["messages"][-1].content)
+            return
+
+        # 图被挂起 → 有工具在等确认
+        state = agent.get_state(config)
+        if not state.next:
+            return
+
+        approved = _ask_approval(state)
+        if approved is None:
+            # 用户拒绝：告诉模型「被拒绝」，让它自己调整
+            print("  [已拒绝，模型会收到拒绝原因]")
+            payload = Command(resume={
+                "decisions": [_reject_decision(state)],
+            })
+        else:
+            payload = Command(resume={"decisions": approved})
+        printed_newline = True
+
+
+def _pending_writes(state) -> list[dict]:
+    """从挂起状态里取出待确认的工具调用。"""
+    out: list[dict] = []
+    try:
+        for task in (state.tasks or ()):
+            for intr in (getattr(task, "interrupts", ()) or ()):
+                value = getattr(intr, "value", None) or {}
+                for req in (value.get("action_requests") or ()):
+                    out.append(req)
+    except Exception:
+        pass
+    return out
+
+
+def _ask_approval(state) -> list[dict] | None:
+    """展示待确认的写操作，问用户是否放行。
+
+    返回 decisions 列表；用户拒绝时返回 None。
+    """
+    pending = _pending_writes(state)
+    if not pending:
+        # 拿不到结构化信息时，退回「一律放行」而不是卡死
+        return [{"type": "approve"}]
+
+    print()
+    print("─" * 60)
+    print("以下操作需要确认：")
+    for i, req in enumerate(pending, 1):
+        name = req.get("name") or "?"
+        args = req.get("args") or {}
+        desc = req.get("description") or ""
+        print(f"\n  [{i}] {name}  {_tool_hint(name, args).strip()}")
+        if desc:
+            print(f"      {desc}")
+        # 写文件时把内容预览出来 —— 这是确认的意义所在
+        for key in ("content", "new"):
+            body = args.get(key)
+            if isinstance(body, str) and body:
+                preview = body if len(body) <= 600 else body[:600] + "…"
+                print("      --- 预览 ---")
+                for line in preview.splitlines()[:20]:
+                    print(f"      | {line}")
+                break
+    print("─" * 60)
+
+    try:
+        answer = input("放行？[y=同意 / n=拒绝 / 其他=同意] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\n[已取消]")
+        return None
+
+    if answer in ("n", "no", "拒绝"):
+        return None
+    return [{"type": "approve"} for _ in pending]
+
+
+def _reject_decision(state) -> dict:
+    pending = _pending_writes(state)
+    reason = "用户拒绝了这次写操作。请说明你打算改什么，或换个方式。"
+    if pending:
+        return {"type": "reject", "reason": reason}
+    return {"type": "reject", "reason": reason}
+
+
+def _tool_hint(name: str, args: dict) -> str:
+    """给工具调用生成一行参数提示（只取最关键的字段）。"""
+    if not isinstance(args, dict):
+        return ""
+    for key in ("path", "command", "pattern", "text", "key"):
+        value = args.get(key)
+        if value:
+            text = " ".join(str(value).split())
+            return f" {text[:60]}"
+    return ""
+
+
+def _looks_like_failure(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(p in low for p in
+               ("error", "err!", "exception", "traceback", "失败", "拒绝"))
 
 
 if __name__ == "__main__":
