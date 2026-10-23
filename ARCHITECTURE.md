@@ -1511,8 +1511,14 @@ config = {..., "recursion_limit": MAX_TOOL_ROUNDS}
 如果原样打印工具消息，一次 `read_file` 就会把整个文件倒到屏幕上，
 把真正的回答冲走。
 
-**流式失败时退回 `invoke`** —— 不同 provider 对 streaming 的支持不一致
-（尤其 `tool_calls` 增量），退回能保证功能不丢。
+**流式失败时退回 `invoke`** —— 但**只有流式本身不可用才退回**。
+
+第一版写的是无条件 `except Exception` 就退回，实测发现这会把
+API 401、网络超时、模型报错全部重试一次，**真实原因被二次失败掩盖**。
+
+现在先用 `_is_streaming_unsupported(exc)` 判断（错误消息里是否含
+`stream` / `not support` 等关键词），不匹配就原样抛出。
+保守起见默认返回 `False`（宁可让错误暴露）。
 
 ### 16.4 项目说明自动加载（`AGENTS.md`）
 

@@ -1094,8 +1094,22 @@ def _run_turn_streaming(agent, question: str, config: dict,
                 print()
                 printed_newline = True
 
-        except Exception:
-            # 流式不可用（provider 不支持 / tool_call 增量异常）→ 退回一次性调用。
+        except Exception as stream_exc:
+            # **只有流式本身不可用时才退回 invoke**，不要把所有异常
+            # 都当成「provider 不支持 streaming」。
+            #
+            # 实测踩过的坑：原实现无条件 except Exception 就退回 invoke，
+            # 结果 API 401 / 网络超时 / 模型报错全都被重试一次，
+            # 真正的错误原因被掩盖，用户看到的是二次失败。
+            #
+            # 现在先判断：如果已经产出过内容（说明流式是通的），
+            # 或者异常类型是鉴权/网络/业务错误，就直接抛出。
+            if printed_any or not _is_streaming_unsupported(stream_exc):
+                if not printed_newline:
+                    print()
+                raise
+
+            # 到这里才认为是「流式不可用」，退回一次性调用。
             if not printed_newline:
                 print()
             result = agent.invoke(
@@ -1119,6 +1133,23 @@ def _run_turn_streaming(agent, question: str, config: dict,
         else:
             payload = Command(resume={"decisions": approved})
         printed_newline = True
+
+
+def _is_streaming_unsupported(exc: Exception) -> bool:
+    """判断异常是否表示「这个 provider 不支持流式」。
+
+    只有这类异常才值得退回一次性 invoke。其他异常（鉴权失败、超时、
+    模型报错）必须原样抛出 —— 否则会被重试一次，真实原因被掩盖。
+
+    判断依据：错误消息里出现 streaming 相关的关键词。
+    保守起见，默认返回 False（即「不退回」），宁可让错误暴露。
+    """
+    text = f"{type(exc).__name__} {exc}".lower()
+    markers = (
+        "stream", "streaming", "not support", "unsupported",
+        "not implemented", "does not support",
+    )
+    return any(m in text for m in markers)
 
 
 def _pending_writes(state) -> list[dict]:

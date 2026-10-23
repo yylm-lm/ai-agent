@@ -1621,6 +1621,24 @@ def eval_agent_runtime(r: Results) -> None:
         r.fail("_looks_like_failure 判断不准")
     r.suite("流式失败识别", ok_fail)
 
+    # 只有「流式不支持」才退回 invoke，其他异常必须原样抛出
+    #
+    # 实测踩过的坑：原实现无条件 except 就退回 invoke，
+    # 结果 API 401 / 超时 / 模型报错全被重试一次，真实原因被掩盖。
+    ok_guard = (
+        agent_mvp._is_streaming_unsupported(
+            RuntimeError("streaming not supported")) is True
+        and agent_mvp._is_streaming_unsupported(
+            RuntimeError("401 Unauthorized")) is False
+        and agent_mvp._is_streaming_unsupported(
+            RuntimeError("timeout")) is False
+        and agent_mvp._is_streaming_unsupported(
+            ValueError("bad request")) is False
+    )
+    if not ok_guard:
+        r.fail("流式退回判断过宽：非流式异常也会被重试，掩盖真实原因")
+    r.suite("只对流式不支持退回", ok_guard)
+
     # --- ④ 项目说明加载 ---
     doc = load_project_doc()
     ok_doc = bool(doc) and len(doc) <= MAX_PROJECT_DOC_CHARS + 200
