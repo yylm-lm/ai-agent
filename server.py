@@ -19,6 +19,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import uuid
 
 from fastapi import FastAPI, HTTPException
@@ -149,6 +150,12 @@ class Runtime:
         rolling = RollingStateStore(self.data_path("rolling.db"))
 
         # 3. 模型：任意 OpenAI 兼容端点（DeepSeek / OpenAI / Ollama / 网关）。
+        #
+        # `max_retries` 只覆盖 HTTP 状态错误，**不覆盖连接层错误**。
+        # 实测：一次连接抖动会让整轮直接失败，用户看到 "Connection error."
+        # 这种无法理解的报错。所以这里额外包一层「仅在还没吐任何内容时
+        # 自动重试一次」，见 `_run` 里的 note——重试逻辑留在那边，
+        # 因为只有它知道「有没有已经发给用户的内容」。
         from langchain_openai import ChatOpenAI
 
         model = ChatOpenAI(
@@ -365,6 +372,17 @@ def _run(payload, config: dict, ctx, runtime: Runtime):
         stream_broken = False
         emitted: set[str] = set()
         current = payload
+        # 连接抖动自动重试：**只在还没跟用户输出过任何内容时**重试。
+        # 一旦发了 delta / 工具卡，重试会让屏幕出现重复内容，
+        # 而且 state 可能已经推进（重复提交 user 消息 → 400）。
+        retried = False
+        spoke = False
+
+        def put_spoken(event: str, data) -> None:
+            nonlocal spoke
+            spoke = True
+            put(event, data)
+
         try:
             while True:
                 if cancel.is_set():
@@ -377,7 +395,7 @@ def _run(payload, config: dict, ctx, runtime: Runtime):
                     if msgs:
                         text = _content_text(msgs[-1])
                         if text:
-                            put("delta", {"text": text})
+                            put_spoken("delta", {"text": text})
                 else:
                     try:
                         for mode, chunk in agent.stream(
@@ -387,10 +405,18 @@ def _run(payload, config: dict, ctx, runtime: Runtime):
                             if cancel.is_set():
                                 break
                             if mode == "messages":
-                                _on_message(chunk, put, emitted)
+                                _on_message(chunk, put_spoken, emitted)
                             else:
-                                _on_update(chunk, put, emitted)
+                                _on_update(chunk, put_spoken, emitted)
                     except Exception as exc:  # noqa: BLE001
+                        if _is_transient_network(exc) and not spoke \
+                                and not retried:
+                            # 一个 delta 都没发过 → 安全重试一次。
+                            # 这类错误在直连境外 API 时非常常见，
+                            # 用户看到的原始报错只有 "Connection error."。
+                            retried = True
+                            time.sleep(1.5)
+                            continue
                         if not _streaming_unsupported(exc):
                             raise
                         # 只有「不支持流式」才退回 invoke，
@@ -424,6 +450,13 @@ def _run(payload, config: dict, ctx, runtime: Runtime):
             elif "401" in str(exc) or "api key" in str(exc).lower():
                 put("error", {"message": (
                     "模型接口鉴权失败。请检查设置里的 API key 与 base_url。"),
+                    "detail": str(exc)[:500]})
+            elif "connect" in str(exc).lower():
+                # 网络抖动很常见（尤其在国内直连境外 API），
+                # 原始异常只有 "Connection error."，对用户毫无意义。
+                put("error", {"message": (
+                    "连不上模型接口。检查网络 / base_url，"
+                    "或换个中转地址后重试。历史已保留，可以再发一次。"),
                     "detail": str(exc)[:500]})
             else:
                 put("error", {"message": f"{name}: {exc}",
@@ -523,6 +556,25 @@ def _streaming_unsupported(exc: Exception) -> bool:
     from agent_mvp import _is_streaming_unsupported
 
     return _is_streaming_unsupported(exc)
+
+
+# 连接层错误：值不值得自动重试一次。
+#
+# 为什么单独判：`max_retries` 只处理 HTTP 状态错误（429/500 等），
+# 连接被重置、DNS 抖动、TLS 握手失败都会直接抛出来。
+# 这一类允许多试一次；**鉴权失败、参数错误不重试** —— 重试只会拖时间，
+# 还会把真实原因埋掉（这条教训在 agent_mvp 里也写过）。
+_TRANSIENT_MARKERS = (
+    "connect", "connection", "timeout", "timed out", "temporarily",
+    "network", "reset", "eof", "ssl", "dns", "getaddrinfo",
+)
+
+
+def _is_transient_network(exc: Exception) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    if "401" in text or "unauthorized" in text or "api key" in text:
+        return False
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
 
 
 def _start_turn() -> None:
