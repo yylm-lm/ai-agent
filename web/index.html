@@ -578,10 +578,14 @@ function approvalCard(pending) {
   const ok = el("button", "primary", "同意");
   const no = el("button", "danger", "拒绝");
   const all = el("button", "", "本轮全部同意");
-  [ok, no, all].forEach((b) => acts.appendChild(b));
+  // 「拒绝」是让模型知道不行、它还会继续想办法；
+  // 「放弃」是这轮我不要了 —— 走 discard，让会话回到可继续发消息的状态。
+  const drop = el("button", "danger", "放弃这轮");
+  drop.title = "丢弃挂起的写操作，结束本轮任务";
+  [ok, no, all, drop].forEach((b) => acts.appendChild(b));
 
   const decide = (decisions) => {
-    [ok, no, all].forEach((b) => (b.disabled = true));
+    [ok, no, all, drop].forEach((b) => (b.disabled = true));
     card.remove();
     sendApproval(decisions);
   };
@@ -591,6 +595,15 @@ function approvalCard(pending) {
     reason: "用户拒绝了这次写操作。请说明你打算改什么，或换个方式。",
   })));
   all.onclick = () => decide(pending.map(() => ({ type: "approve" })));
+  drop.onclick = async () => {
+    [ok, no, all, drop].forEach((b) => (b.disabled = true));
+    if (!S.sessionId) return;
+    card.remove();
+    addThinking();
+    await streamTurn("/api/sessions/" + encodeURIComponent(S.sessionId)
+                     + "/discard", {});
+    refreshSessions();
+  };
 
   card.appendChild(head);
   card.appendChild(body);
@@ -635,7 +648,19 @@ async function streamTurn(path, payload, opts) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (_) {}
     endAssistant();
-    addSystem("请求失败：" + detail, true);
+
+    // 409 pending_approval：这个会话挂着写操作等确认。
+    // 笼统报「请求失败」会让用户以为坏了 —— 其实把审批卡弹出来就能继续。
+    if (res.status === 409 && detail && detail.code === "pending_approval") {
+      S.pending = detail.pending || [];
+      approvalCard(S.pending);
+      toast("这个会话有写操作等你确认");
+    } else if (res.status === 409) {
+      addSystem(String(detail.message || detail), true);
+    } else {
+      addSystem("请求失败：" + (typeof detail === "string"
+        ? detail : JSON.stringify(detail)), true);
+    }
     S.running = false;
     updateRunUI();
     return;
