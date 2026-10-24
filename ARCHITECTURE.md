@@ -1956,6 +1956,131 @@ check_bash = "bash" in str(argv[0])                        # ← 只测当前选
 
 ---
 
-## 19. 一句话总览
+## 19. 桌面 app（`server.py` + `web/index.html`）
+
+目标：**用户下载 → 自己填 LLM API → 直接能用**。
+CLI 版（`agent_mvp.py`）保留不动，app 是它外面的一层壳。
+
+### 19.1 分层
+
+```text
+web/index.html     单文件前端（无构建链）：会话侧栏 / 流式对话 / 工具卡 / 审批卡 / 设置页
+      │  fetch + SSE
+      ▼
+server.py          FastAPI：/api/chat、/api/approval、/api/settings、/api/sessions ...
+      │  复用，不改逻辑
+      ▼
+agent_mvp.py       模型 + 工具 + 中间件纵横（与 CLI 完全相同的一套）
+```
+
+**没有重写 agent**。app 只做三件事：把 CLI 的组装过程参数化、
+把 `print` 换成 SSE 事件、把 `input()` 换成交互卡片。
+
+### 19.2 为什么 SSE 而不是 WebSocket
+
+模型输出是单向流。SSE 用普通 HTTP 就能跑，浏览器原生支持，
+断线重连语义也简单。WebSocket 要额外维护心跳与双向协议。
+
+**中断即结束本次流**：写操作需要确认时，这一轮 SSE 发 `interrupt`
+事件后**主动结束连接**。前端拿到 pending 列表，用户点了之后
+再 POST `/api/approval` 发起续跑。好处是每次 HTTP 请求都是
+「一段可等待的运行」，不在一个长连接里做双向会话状态机。
+
+### 19.3 关键坑（都是实测踩出来的）
+
+| 坑 | 现象 | 修法 |
+|---|---|---|
+| 流式下的 `tool_calls.args` 是**分片 JSON 字符串** | 工具卡永远显示「无参数」 | 完整参数只在 `stream_mode="updates"` 的 `model` 节点里，改到那里取（19.4） |
+| 会话还挂着未确认写操作时发新消息 | 接口 400：`assistant message with 'tool_calls' must be followed by tool messages` | `/api/chat` 先查 `state.next` + pending，返回 **409 + pending**，让用户先处理 |
+| 前端用 `bool(state.next)` 判断「待确认」 | 已完成的会话也显示「待确认」 | pending 必须同时满足 `state.next` **且** 能取到 `_pending_writes` |
+| `streamTurn(path, payload, { onApproval })` | 不传第三个参数就抛 `Cannot destructure property ... of undefined`，助手气泡永远卡在「思考中」 | 改成 `opts` 再手动取 |
+| `fillSettings()` 只存了 `$settings` | 点发送永远判定「未配置」，弹设置页但**不发请求** | 同时写 `S.settings`（见 19.6） |
+| 工作区只读时 `makedirs` 抛 PermissionError | `/api/health` 直接 500，页面打开了但点不动 | 探测写入失败 → 降级到 `%LOCALAPPDATA%/AgentDesk/workspaces/<hash>`，并在页面顶部提示 |
+| 打包后找不到 `web/` | 页面 404 | `_resource_dir()` 依次查 `sys._MEIPASS` / 模块目录 / `_internal` / exe 目录 |
+| PyInstaller spec 里用 `__file__` | `NameError: name '__file__' is not defined` | spec 由 exec 运行，必须用 `SPECPATH` |
+
+### 19.4 两个流的分工
+
+```python
+agent.stream(..., stream_mode=["messages", "updates"])
+```
+
+- **`messages`**：逐 token 文本。这里**只取 `chunk.content`**。
+  `tool_calls` 在这一层是**逐字符到达的 JSON 字符串**，`args` 一直是空的。
+- **`updates`**：节点跑完后的完整状态。`model` 节点里有已解析好的
+  `args` 和 `tool_call_id` —— 工具卡片必须从这里发。
+  `tools` 节点里有 `ToolMessage`，用它把卡片从「运行中」改成「完成/出错」。
+
+一次工具调用只发一张卡片：用 `emitted` 集合按 `tool_call_id` 去重
+（两个流可能都会吐出同一个调用）。
+
+### 19.5 配置与密钥
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| `base_url` / `api_key` / `model` | `%LOCALAPPDATA%\AgentDesk\settings.json` | 任何 OpenAI 兼容端点：DeepSeek / OpenAI / Ollama / 中转 |
+| 会话 Checkpoint / 记忆 / 冷存储 | `<工作区>/.agent_data/` | 沿用 CLI 的约定（18.3） |
+| 工作区不可写时 | `%LOCALAPPDATA%\AgentDesk\workspaces\<sha1>` | 保证 app 仍能启动 |
+
+**密钥不出本机**：`public_view()` 只返回打码值与 `has_api_key`；
+前端 key 输入框永远为空（留空 = 不修改），页面源码里不会出现明文。
+API key 放在**数据目录**而不是仓库目录 —— 那里可能被用户 git 提交。
+
+首次运行若环境变量或项目 `.env` 里有 `DEEPSEEK_API_KEY`，会预填，
+老用户从 CLI 升级过来不用重填。
+
+### 19.6 「页面能点但没反应」这类 bug 的教训
+
+`fillSettings()` 第一版写成了：
+
+```js
+function fillSettings(s) { $settings = s; /* 表单回填 */ }
+```
+
+而 `send()` 的判断是 `if (!S.settings || !S.settings.runtime_ready)`。
+两个变量名字像、但**不是同一个**，于是每次点发送都走「未配置」分支：
+弹出设置页、连 `/api/chat` 都不发。页面看起来一切正常，
+只有盯着 Network 面板才发现一个请求都没有。
+
+> **教训**：状态只留**一份**。表单回填需要的那份就从唯一状态读，
+> 不要另起一个「长得像」的变量。UI 测试必须断言**请求真的发出**，
+> 而不只是「按钮可点」。
+
+### 19.7 验收方式
+
+三层，全部用临时目录隔离（不碰真实 `agent.db`）：
+
+| 层 | 脚本 | 覆盖 |
+|---|---|---|
+| API | 临时 `e2e` | 对话流式增量、工具调用带完整参数、中断前不落盘、同意后落盘且内容正确、残留中断 409、discard 后可继续、会话列表与历史回放、非法工作区 400 |
+| 浏览器 | Playwright + 本地 Chrome | 真实点击发送、审批卡预览、刷新后恢复历史与工具卡、新会话/切会话、空状态示例卡、无控制台错误 |
+| 打包 | 从**别的目录**启动 exe | 页面加载、真对话、真审批落盘、会话列表、只读工作区降级 |
+
+浏览器测试**必须**覆盖「发送 → 请求真的发出」与「刷新后历史还在」，
+这两条是最容易被纯逻辑测试漏掉、又最容易被用户第一眼发现的。
+
+### 19.8 打包
+
+```powershell
+.\venv\Scripts\python.exe -m PyInstaller build_exe.spec --noconfirm --clean
+# 结果：dist\AgentDesk\AgentDesk.exe（onedir，约 142 MB，解压即用）
+```
+
+选 **onedir 而不是 onefile**：onefile 每次启动都要解压几十 MB，
+冷启动慢且更容易被杀毒误报。发版时把 `dist\AgentDesk\` 压成 zip。
+
+不打包进发行版的：`evals/`（开发验证）、`.models/`（91MB 模型，
+app 里冷存储默认关闭）、`*.db`、`venv/`。
+
+**默认关闭冷存储**是发行版的产品决定：它要首次下载 91MB 的
+embedding 模型，而「下载 app 试用」的用户不该先卡在一个下载上。
+需要更强历史召回时在设置页打开。
+
+> 普通用户也可以用 `run_app.bat`：首次运行自动建 venv、装依赖，
+> 然后打开浏览器。两条路都能用，exe 只是省掉装 Python 这一步。
+
+---
+
+## 20. 一句话总览
 
 > **Agent 负责想和调工具；Checkpoint 记住「这场聊天说了啥」；MemoryStore 记住「这个人长期是谁」；Context Manager 决定「这一次模型该看哪一段聊天和哪几条记忆」。**

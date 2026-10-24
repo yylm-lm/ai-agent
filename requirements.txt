@@ -37,3 +37,13 @@ sqlite-vec==0.1.9
 # this machine cannot reach huggingface.co, so a wiped cache cannot be
 # re-downloaded and vector search would stay broken.
 
+# --- Desktop app (server.py + web/index.html) ---
+# Local HTTP backend for the browser UI. SSE streaming needs no extra deps.
+fastapi==0.161.1
+uvicorn==0.54.0
+# Used by /api/settings/test to probe an OpenAI-compatible endpoint.
+httpx==0.28.1
+
+# Packaging only - not needed to RUN the app from source.
+# pyinstaller==6.22.3
+

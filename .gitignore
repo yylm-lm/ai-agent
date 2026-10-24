@@ -10,3 +10,7 @@ __pycache__/
 .models/
 .idea/
 venv/
+# PyInstaller 的中间产物与打包结果（发行包用 zip 分发，不入库）
+build/
+dist/
+*.spec.bak
