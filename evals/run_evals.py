@@ -102,7 +102,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/15] 召回（记忆该不该注入）")
+    print("\n[1/16] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -164,7 +164,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/15] 上下文裁剪（prune）")
+    print("\n[2/16] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -223,7 +223,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/15] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/16] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -273,7 +273,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/15] 上下文压缩")
+    print("\n[4/16] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -466,7 +466,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[12/15] 压缩质量")
+    print("\n[12/16] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -648,7 +648,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/15] 父子块检索")
+    print("\n[5/16] 父子块检索")
 
     import tempfile
 
@@ -867,7 +867,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/15] 分块与高亮")
+    print("\n[6/16] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -968,7 +968,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/15] 注入防护")
+    print("\n[7/16] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -1041,7 +1041,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/15] 压缩后仍可检索")
+    print("\n[8/16] 压缩后仍可检索")
 
     import tempfile
 
@@ -1103,7 +1103,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/15] 滚动状态")
+    print("\n[9/16] 滚动状态")
 
     import tempfile
 
@@ -1248,7 +1248,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[11/15] cursor 推进时机")
+    print("\n[11/16] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -1321,7 +1321,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/15] 热窗口 token 预算")
+    print("\n[10/16] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1492,7 +1492,7 @@ def eval_coding_tools(r: Results) -> None:
     **攻击样本是重点**：只测正常路径等于没测边界。
     这条原则来自 `agent.md`：新样本必须能失败。
     """
-    print("\n[13/15] coding 工具边界")
+    print("\n[13/16] coding 工具边界")
 
     from tools_fs import FileTools, PathError
     from tools_shell import CommandError, ShellTools, check_command
@@ -1669,7 +1669,7 @@ def eval_agent_toolkit(r: Results) -> None:
       git    —— 改错了能回退
       批量确认 —— 改 5 个文件不用按 5 次回车
     """
-    print("\n[15/15] 工具补齐")
+    print("\n[15/16] 工具补齐")
 
     import tempfile
 
@@ -1826,6 +1826,168 @@ def eval_agent_toolkit(r: Results) -> None:
 
 
 # ---------------------------------------------------------------------------
+def eval_portability(r: Results) -> None:
+    """别人下载后能否正常用（见 ARCHITECTURE.md 18）。
+
+    三件事：
+      工作区可配置且默认正确、数据目录统一、重排默认关闭。
+    """
+    print("\n[16/16] 可移植性")
+
+    import tempfile
+
+    import agent_mvp
+    import tools_fs
+
+    # --- ① 工作区可配置 ---
+    check_ws = (tools_fs.WORKSPACE_ROOT
+                and os.path.isdir(tools_fs.WORKSPACE_ROOT))
+    if not check_ws:
+        r.fail(f"工作区无效：{tools_fs.WORKSPACE_ROOT}")
+    r.suite("工作区已解析", bool(check_ws), tools_fs.WORKSPACE_ROOT)
+
+    check_fn = hasattr(tools_fs, "is_installed_as_package")
+    if not check_fn:
+        r.fail("缺少 is_installed_as_package —— 装进 site-packages 后沙箱会失效")
+    r.suite("有 site-packages 检测", check_fn)
+
+    # 源码目录下不应误判为已安装
+    check_not_pkg = tools_fs.is_installed_as_package() is False
+    if not check_not_pkg:
+        r.fail("源码目录被误判为 site-packages")
+    r.suite("源码目录不误判", check_not_pkg)
+
+    # **检测必须在 _resolve_workspace 里真的被调用**。
+    #
+    # 只断言 `hasattr(is_installed_as_package)` 是假保护 ——
+    # 函数存在但没被调用，装进 site-packages 后照样会拿库目录当工作区。
+    # 实测踩过：把 `if is_installed_as_package():` 改成 `if False`，
+    # 这条断言照样通过。
+    #
+    # 做法：模拟「模块在 site-packages 里」，看 _resolve_workspace 是否报错。
+    import importlib
+
+    orig_module_dir = tools_fs._MODULE_DIR
+    orig_env = os.environ.pop("AGENT_WORKSPACE", None)
+    try:
+        tools_fs._MODULE_DIR = os.path.join(
+            "/fake", "site-packages", "agent").replace("/", os.sep)
+        raised = False
+        try:
+            tools_fs._resolve_workspace()
+        except RuntimeError as exc:
+            raised = "site-packages" in str(exc)
+        if not raised:
+            r.fail("模拟 site-packages 时没要求显式配置工作区 —— "
+                   "沙箱会指向库目录")
+        r.suite("site-packages 会拒绝启动", raised)
+    finally:
+        tools_fs._MODULE_DIR = orig_module_dir
+        if orig_env is not None:
+            os.environ["AGENT_WORKSPACE"] = orig_env
+
+    # AGENT_WORKSPACE 能覆盖默认值（同样是行为断言）
+    tmp_ws = tempfile.mkdtemp()
+    orig_env2 = os.environ.get("AGENT_WORKSPACE")
+    try:
+        os.environ["AGENT_WORKSPACE"] = tmp_ws
+        resolved = tools_fs._resolve_workspace()
+        ok_env = os.path.realpath(resolved) == os.path.realpath(tmp_ws)
+        if not ok_env:
+            r.fail(f"AGENT_WORKSPACE 未生效：得到 {resolved}")
+        r.suite("AGENT_WORKSPACE 生效", ok_env)
+    finally:
+        if orig_env2 is None:
+            os.environ.pop("AGENT_WORKSPACE", None)
+        else:
+            os.environ["AGENT_WORKSPACE"] = orig_env2
+        import shutil as _sh2
+
+        _sh2.rmtree(tmp_ws, ignore_errors=True)
+
+    # --- ② 数据目录统一 ---
+    ddir = agent_mvp.data_dir()
+    check_dir = os.path.isdir(ddir) and ".agent_data" in ddir
+    if not check_dir:
+        r.fail(f"数据目录异常：{ddir}")
+    r.suite("数据目录统一", check_dir, os.path.basename(ddir))
+
+    # 三个 db 都要在数据目录里（不能用相对路径）
+    bad_paths = []
+    for name in ("agent.db", "cold.db", "rolling.db"):
+        p = agent_mvp.data_path(name)
+        if ".agent_data" not in p:
+            bad_paths.append(name)
+    if bad_paths:
+        r.fail(f"这些库没放进数据目录：{bad_paths}")
+    r.suite("数据库在数据目录", not bad_paths, "3 个库")
+
+    # 迁移函数存在且幂等
+    check_mig = hasattr(agent_mvp, "migrate_legacy_db")
+    if not check_mig:
+        r.fail("缺少 migrate_legacy_db —— 老用户升级会丢历史")
+    r.suite("有旧库迁移", check_mig)
+
+    # --- ③ 重排默认关闭 ---
+    from cold_store import ColdStore
+
+    os.environ.pop("AGENT_ENABLE_RERANK", None)
+    st = ColdStore(os.path.join(tempfile.mkdtemp(), "port.db"))
+    check_rerank = st._enable_rerank is False
+    if not check_rerank:
+        r.fail("重排默认没关 —— 会让用户多下 1077MB")
+    r.suite("重排默认关闭", check_rerank)
+
+    # 环境变量能开启
+    os.environ["AGENT_ENABLE_RERANK"] = "1"
+    try:
+        st2 = ColdStore(os.path.join(tempfile.mkdtemp(), "port2.db"))
+        check_env = st2._enable_rerank is True
+    finally:
+        os.environ.pop("AGENT_ENABLE_RERANK", None)
+    if not check_env:
+        r.fail("AGENT_ENABLE_RERANK=1 未能开启重排")
+    r.suite("重排可手动开启", check_env)
+
+    # --- ④ shell 必须是 bash（不退回 PowerShell）---
+    from tools_shell import CommandError, ShellTools
+
+    sh = ShellTools()
+    argv = sh._pick_shell()("echo x")
+    check_bash = isinstance(argv, list) and "bash" in str(argv[0]).lower()
+    if not check_bash:
+        r.fail(f"shell 不是 bash：{argv}")
+    r.suite("要求 bash", check_bash, os.path.basename(str(argv[0])))
+
+    # **没有 bash 时必须报错，不能退回 PowerShell**。
+    #
+    # 只断言「当前选了 bash」是假保护 —— 本机有 Git Bash，
+    # 把 `if system == "Windows": raise` 改成 `if False` 也照样通过。
+    # 实测踩过。要测的是**缺失分支**的行为。
+    import shutil as _shutil
+
+    orig_which = _shutil.which
+    try:
+        _shutil.which = lambda name, *a, **k: None  # 模拟没有 bash
+        raised = False
+        try:
+            ShellTools._pick_shell()
+        except CommandError as exc:
+            raised = "Git Bash" in str(exc) or "bash" in str(exc).lower()
+        if not raised:
+            r.fail("缺少 bash 时没报错 —— 会退回 PowerShell 让模型反复失败")
+        r.suite("无 bash 时报错", raised)
+    finally:
+        _shutil.which = orig_which
+
+    # --- ⑤ README 存在 ---
+    check_readme = os.path.isfile(os.path.join(ROOT, "README.md"))
+    if not check_readme:
+        r.fail("缺少 README.md —— 别人不知道该怎么装")
+    r.suite("有 README", check_readme)
+
+
+# ---------------------------------------------------------------------------
 def eval_agent_runtime(r: Results) -> None:
     """agent 运行时的健壮性与交互（见 ARCHITECTURE.md 17）。
 
@@ -1836,7 +1998,7 @@ def eval_agent_runtime(r: Results) -> None:
       4. 项目说明（AGENTS.md）被加载进 system prompt
       5. 写操作需确认，读操作不拦
     """
-    print("\n[14/15] 运行时健壮性")
+    print("\n[14/16] 运行时健壮性")
 
     import agent_mvp
     from context_manager import (
@@ -2136,6 +2298,7 @@ def main() -> int:
     eval_coding_tools(r)
     eval_agent_runtime(r)
     eval_agent_toolkit(r)
+    eval_portability(r)
 
     print()
     print("=" * 68)

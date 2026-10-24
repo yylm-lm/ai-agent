@@ -36,8 +36,74 @@ import os
 import re
 from pathlib import Path
 
-# 工作区根目录（本文件所在目录）。
-WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+# 工作区根目录的确定顺序（见 ARCHITECTURE.md 18.1）：
+#   1. 环境变量 AGENT_WORKSPACE（显式指定，最优先）
+#   2. 模块所在目录（默认：agent 装在哪就管哪）
+#
+# **为什么默认是模块目录而不是 cwd**：
+# 用户要求「默认为 agent 所在目录」——把 agent 放进某个项目里，
+# 它默认就管那个项目。cwd 会因为「从哪里启动」而漂移，容易误操作。
+#
+# **但模块在 site-packages 时要强制用户指定**：
+# 别人 pip install 后模块在 `site-packages`，默认工作区就会变成
+# 第三方库目录 —— 沙箱形同虚设，模型会去改库文件。
+# 所以下面有 `is_installed_as_package()` 检测，命中就要求显式配置。
+_MODULE_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+
+
+def is_installed_as_package() -> bool:
+    """判断本模块是否被安装到了 site-packages（而非源码目录）。"""
+    lowered = _MODULE_DIR.replace("\\", "/").lower()
+    markers = ("/site-packages/", "/dist-packages/",
+               "/lib/python", "/node_modules/")
+    return any(m in lowered for m in markers)
+
+
+def _resolve_workspace() -> str:
+    """按优先级确定工作区根目录。"""
+    env = (os.environ.get("AGENT_WORKSPACE") or "").strip()
+    if env:
+        real = os.path.realpath(env)
+        if not os.path.isdir(real):
+            raise RuntimeError(
+                f"AGENT_WORKSPACE 指向的路径不存在或不是目录：{env!r}"
+            )
+        return real
+
+    if is_installed_as_package():
+        raise RuntimeError(
+            "检测到本程序安装在 site-packages 里，"
+            "此时无法确定工作区。\n"
+            "请显式指定要操作的项目目录：\n"
+            f"  Windows:  set AGENT_WORKSPACE=D:\\your\\project\n"
+            f"  Linux/Mac: export AGENT_WORKSPACE=/your/project\n"
+            f"（当前模块路径：{_MODULE_DIR}）"
+        )
+    return _MODULE_DIR
+
+
+WORKSPACE_ROOT = _resolve_workspace()
+
+
+def set_workspace_root(path: str) -> str:
+    """运行中切换工作区根目录，返回规范化后的路径。
+
+    桌面 app 让用户选「要改哪个项目」，而路径校验、受保护路径、
+    相对路径展示都挂在 WORKSPACE_ROOT 上。这里直接改模块全局 ——
+    `resolve_path()` 每次调用都读它，所以切换立刻生效。
+
+    约束：必须是已存在的目录。调用方负责在切换**之后**再构造工具，
+    否则工具会以旧根初始化。
+    """
+    global WORKSPACE_ROOT
+    raw = (path or "").strip()
+    if not raw:
+        raise PathError("工作区路径不能为空")
+    real = os.path.realpath(raw)
+    if not os.path.isdir(real):
+        raise PathError(f"工作区不存在或不是目录：{raw!r}")
+    WORKSPACE_ROOT = real
+    return WORKSPACE_ROOT
 
 # 受保护的路径（相对工作区）。命中则拒绝一切读写。
 #
@@ -52,6 +118,9 @@ DENY_PATHS = (
     ".env",
     ".models",
     "venv",
+    # 运行时数据库目录（checkpoint / 冷存储 / 滚动状态）。
+    # 整个目录受保护：agent 不应读写自己的会话历史与索引。
+    ".agent_data",
     "agent.db",
     "cold.db",
     "rolling.db",

@@ -176,19 +176,17 @@ class ShellTools:
 
         timeout = max(1, min(int(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT))
 
-        # Windows 上优先用 Git Bash —— 跨平台命令写法一致性好。
-        # _pick_shell() 返回 argv 列表（配 shell=False），或 None（退回系统 shell）。
+        # 统一走 bash（Windows 用 Git Bash）。没有 bash 会抛 CommandError，
+        # 附带安装指引 —— 不退回 PowerShell，见 _pick_shell 的说明。
         argv = self._pick_shell()(command)
-        use_shell = argv is None
-        final_argv = command if use_shell else argv
 
         # **超时必须杀进程树**：subprocess.run(timeout=) 只杀父进程，
         # 子进程（如 `sleep 5`）会继续跑。实测设 timeout=1 却等了 5.9 秒。
         # 所以这里用 Popen + 进程组，超时后整组终止。
         try:
             proc = subprocess.Popen(
-                final_argv,
-                shell=use_shell,
+                argv,
+                shell=False,
                 cwd=workdir,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -256,13 +254,31 @@ class ShellTools:
 
     @staticmethod
     def _pick_shell():
-        """返回可调用对象：把命令包装成 argv 列表；或 None 表示用默认 shell。"""
+        """返回可调用对象：把命令包装成 argv 列表。
+
+        **本项目是 Windows 版，要求 Git Bash。**
+        实测教训：退回 PowerShell 会让模型困惑 —— 它按 bash 语法写
+        `./venv/bin/python`，PowerShell 不认，报 exit 127 后又得重试。
+        与其让模型摸索，不如启动时就说清。
+
+        Linux/macOS 上 bash 本来就有，同一套代码直接可用。
+        """
+        import platform
         import shutil
 
         bash = shutil.which("bash")
         if bash:
             return lambda command: [bash, "-lc", command]
-        pwsh = shutil.which("pwsh") or shutil.which("powershell")
-        if pwsh:
-            return lambda command: [pwsh, "-NoProfile", "-Command", command]
-        return None
+
+        system = platform.system()
+        if system == "Windows":
+            raise CommandError(
+                "未找到 bash。本项目当前是 **Windows 版**，要求 Git Bash。\n"
+                "请安装 Git for Windows：https://git-scm.com/download/win\n"
+                "装好后确认 `bash --version` 能在终端里跑通。\n"
+                "（不退回 PowerShell 的原因：模型按 bash 语法写命令，"
+                "PowerShell 会不认，导致反复失败。）"
+            )
+        raise CommandError(
+            f"未找到 bash（系统：{system}）。本项目只支持带 bash 的环境。"
+        )

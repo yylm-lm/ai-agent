@@ -66,6 +66,28 @@ DEFAULT_TOP_K = 3
 # 早期取 -3.0 偏松，会放过「股票怎么买」这类（-2.50）。
 MIN_RERANK_SCORE = -1.5
 
+# 无重排时的低置信门槛：用**向量距离**代替 rerank 分数。
+#
+# 为什么必须有这个：`MIN_RERANK_SCORE` 依赖重排分数，
+# 而关掉重排后所有 `score` 恒为 0.0 —— `0.0 >= -1.5` 恒真，
+# 过滤**完全失效**（实测确认）。此时唯一可用的置信信号是向量距离。
+#
+# 与 `DEFAULT_MAX_DISTANCE` 的关系：
+#   max_distance 是**准入**门槛（1.08），挡掉明显无关的；
+#   这里是**取舍**门槛，收得更紧，用于减少噪音轮次。
+#
+# 取值依据（子块级实测，7 条正例）：
+#   期望轮次的距离:      0.4245 ~ 0.9384
+#   其它轮次最近的距离:  0.8361 ~ 1.1527
+#
+# **两者有重叠**（0.8361 < 0.9384），所以单靠距离无法完全分开 ——
+# 这是嵌入模型的固有限制，不是阈值能解决的。
+#
+# 取 **0.96**：略高于最大期望距离（0.9384），保证不误杀正例；
+# 代价是放过 0.8361~0.96 之间的部分噪音（但总比误杀好）。
+# 早期取 0.95 —— 实测会误杀「堆溢出怎么排查」（0.9384 那条）。
+MIN_VECTOR_CONFIDENCE = 0.96
+
 # user 子块在重排后的降权幅度。
 #
 # 为什么要降权：用户的问题已经在对话历史里，检索它的价值低于检索答案。
@@ -240,10 +262,22 @@ class ColdStore:
         reranker_name: str = "BAAI/bge-reranker-base",
         max_distance: float = DEFAULT_MAX_DISTANCE,
         top_k: int = DEFAULT_TOP_K,
-        enable_rerank: bool = True,
+        enable_rerank: bool | None = None,
         min_rerank_score: float = MIN_RERANK_SCORE,
         cache_dir: str | None = None,
     ):
+        # 重排**默认关闭**（见 ARCHITECTURE.md 7.3 末的实测与调研）：
+        #   1. 主流 coding agent 都不用 Cross-Encoder 重排
+        #      （Cursor 万亿向量也不用；Claude Code 纯 Glob+Grep）
+        #   2. 它要额外 1077 MB 模型，而 embedding 只要 91 MB
+        #   3. 实测：关掉后 top1 仍是 7/7、平均返回轮次也是 1.3 ——
+        #      与有重排完全持平（靠向量距离门槛替代）
+        #
+        # 想开的话设环境变量：AGENT_ENABLE_RERANK=1
+        if enable_rerank is None:
+            enable_rerank = (
+                os.environ.get("AGENT_ENABLE_RERANK", "0").strip() == "1"
+            )
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._lock = threading.RLock()
         self.max_distance = max_distance
@@ -691,6 +725,8 @@ class ColdStore:
                 "rrf": h.rrf_score,
                 "child_id": int(h.message_id),
                 "paths": h.paths,
+                # 保留向量距离：无重排时它是唯一的置信度信号。
+                "vector_distance": h.vector_distance,
                 "meta": meta,
             })
 
@@ -784,11 +820,39 @@ class ColdStore:
             candidates = [c for c in candidates
                           if not _is_hot(c["meta"]["user"])]
 
-        # 低置信过滤：分数低于阈值的轮次不返回。
-        # 没有这一步的话，无关查询会带回「分数 -3.76 的勉强结果」，
-        # 调用方无从判断该不该用，等于把拒答责任推给了上层。
-        candidates = [c for c in candidates
-                      if c["score"] >= self.min_rerank_score]
+        # 低置信过滤：**两套门槛，按是否有重排分数二选一**。
+        #
+        # 有重排：用重排分数（`min_rerank_score`）。
+        # 无重排：score 恒为 0.0，那个门槛恒真、完全失效 ——
+        #        必须改用**向量距离**（`MIN_VECTOR_CONFIDENCE`）。
+        #
+        # **关键：距离要按「该轮最近的子块」算，不能用代表子块的。**
+        # 实测踩过：`循环依赖怎么处理` 这轮里，答案子块距离 0.4245（很近），
+        # 但问题子块距离 1.02（很远）。无重排时代表子块按 RRF 选，
+        # 而 RRF 相邻排名只差 0.0003，很容易选到问题子块 ——
+        # 用它的距离做判定，整轮被误杀，正确答案就这样丢了。
+        #
+        # 所以必须回看该轮**所有**命中子块，取最小距离。
+        if self.rerank_available:
+            candidates = [c for c in candidates
+                          if c["score"] >= self.min_rerank_score]
+        else:
+            kept = []
+            for c in candidates:
+                # 汇总该轮全部命中子块的距离
+                dists = [
+                    it.get("vector_distance")
+                    for it in by_turn.get(c["turn_id"], [])
+                    if it.get("vector_distance") is not None
+                ]
+                if not dists:
+                    # 纯 BM25 命中（无向量）→ 无法用距离判定，保留
+                    kept.append(c)
+                    continue
+                if min(dists) <= MIN_VECTOR_CONFIDENCE:
+                    c["best_distance"] = min(dists)
+                    kept.append(c)
+            candidates = kept
 
         out = []
         for c in candidates[:k]:

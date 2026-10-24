@@ -25,6 +25,93 @@ load_dotenv()
 
 MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 
+# 数据目录：所有本地数据库都放这里，**不用相对路径**。
+#
+# 为什么必须这么做：之前 `agent.db` / `cold.db` / `rolling.db`
+# 都是相对当前目录的。别人从别的目录启动程序，会在那里新建空库 ——
+# 表现为「之前的对话全丢了」，而且没有任何提示。
+#
+# 位置：工作区下的 `.agent_data/`（工作区由 tools_fs 决定，
+# 默认是 agent 所在目录，可用 AGENT_WORKSPACE 覆盖）。
+def data_dir() -> str:
+    """返回存放本地数据库的目录，不存在则创建。"""
+    from tools_fs import WORKSPACE_ROOT
+
+    path = os.path.join(WORKSPACE_ROOT, ".agent_data")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+def data_path(name: str) -> str:
+    """返回某个数据库文件的完整路径。"""
+    return os.path.join(data_dir(), name)
+
+
+def migrate_legacy_db(filename: str) -> str:
+    """把旧位置（工作区根目录）的数据库迁移到数据目录。
+
+    为什么需要：早期版本用相对路径存库，文件就在工作区根目录。
+    改成 `.agent_data/` 之后，如果不迁移，用户会看到「历史全没了」——
+    数据其实还在旧文件里，只是程序不再读它。
+
+    规则：
+      - 新位置已存在且**非空**  → 不覆盖，保留新库
+      - 新位置不存在或为空      → 把旧库复制过去（用 copy 不用 move，
+                                  原件留着更安全，确认无误后可手删）
+    """
+    new_path = data_path(filename)
+    from tools_fs import WORKSPACE_ROOT as WORKSPACE_ROOT_FOR_DB
+
+    old_path = os.path.join(WORKSPACE_ROOT_FOR_DB, filename)
+
+    if os.path.abspath(new_path) == os.path.abspath(old_path):
+        return new_path
+    if not os.path.exists(old_path):
+        return new_path
+
+    def _db_has_data(path: str) -> bool:
+        """判断数据库里是否有**实际数据行**（不只看表存不存在）。
+
+        实测踩过的坑：`MemoryStore.__init__` 会先建表，
+        于是新库里有 `memories` 表（但 0 行）。
+        如果只看「有没有表」，就会误判为「非空」而跳过迁移 ——
+        用户的 checkpoint 全丢。必须数行数。
+        """
+        try:
+            conn = sqlite3.connect(path)
+            try:
+                tables = [
+                    r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")
+                    if not r[0].startswith("sqlite_")
+                ]
+                for t in tables:
+                    try:
+                        n = conn.execute(
+                            f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+                    except Exception:
+                        continue
+                    if n > 0:
+                        return True
+                return False
+            finally:
+                conn.close()
+        except Exception:
+            return False
+
+    if os.path.exists(new_path) and _db_has_data(new_path):
+        return new_path  # 新库已有真实数据，不动
+
+    try:
+        import shutil
+
+        shutil.copy2(old_path, new_path)
+        print(f"[迁移] 已把 {filename} 从工作区根目录复制到 .agent_data/")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[迁移] {filename} 复制失败（继续用旧库）：{exc}")
+        return old_path
+    return new_path
+
+
 # 上下文管理：默认按 **token 预算**（HOT_WINDOW_TOKENS = 32768）。
 #
 # **不要传 keep_turns**：那会走旧的「按轮次裁剪」分支，绕过 token 预算。
@@ -460,7 +547,8 @@ class MemoryStore:
             self.conn.close()
 
 
-memory_store = MemoryStore()
+# 长期记忆：放在数据目录里，不用相对路径（换目录启动不会丢）
+memory_store = MemoryStore(migrate_legacy_db("agent.db"))
 
 
 # 摘要提示词：默认的框架提示词是英文的，中文对话容易得到英文摘要，所以自定义。
@@ -794,8 +882,15 @@ def create_memory_tools():
     ]
 
 
-def create_coding_tools():
+def create_coding_tools(workspace: str | None = None):
     """把文件与终端工具包装成 LangChain 工具。
+
+    workspace：这批工具操作的项目根目录。桌面 app 里它是用户选的项目；
+    不传则用 `tools_fs.WORKSPACE_ROOT`（默认 agent 所在目录，CLI 行为不变）。
+
+    **必须显式传给 ShellTools / GitTools**：这两个类的默认值是
+    「模块所在目录」，不传就会在 agent 安装目录里跑命令，
+    而不是用户的项目 —— 表现为「改的文件不在预期位置」。
 
     工具集参照主流 coding agent（Claude Code 6 个核心 / Cline 6 个）：
 
@@ -814,8 +909,8 @@ def create_coding_tools():
     from tools_fs import FileTools, PathError
     from tools_shell import CommandError, ShellTools
 
-    fs = FileTools()
-    shell = ShellTools()
+    fs = FileTools(workspace)
+    shell = ShellTools(workspace)
 
     @tool
     def read_file(path: str, offset: int = 1, limit: int = 2000) -> str:
@@ -920,7 +1015,7 @@ def create_coding_tools():
     # ---------- git ----------
     from tools_git import GitError, GitTools
 
-    git = GitTools()
+    git = GitTools(workspace)
 
     @tool
     def git_status() -> str:
@@ -988,7 +1083,7 @@ def main() -> None:
     )
 
     conn = sqlite3.connect(
-        "agent.db",
+        migrate_legacy_db("agent.db"),
         check_same_thread=False,
     )
     checkpointer = SqliteSaver(conn)
@@ -1003,7 +1098,7 @@ def main() -> None:
     # 独立 db 文件，与 Checkpoint / memories 分开，互不影响。
     from cold_store import ColdStore
 
-    cold_store = ColdStore("cold.db")
+    cold_store = ColdStore(migrate_legacy_db("cold.db"))
     _health = cold_store.health()
     print(
         f"[冷存储] 语义检索={_health['semantic']} "
@@ -1014,7 +1109,7 @@ def main() -> None:
 
     # 滚动状态：从工具调用里确定性提取「会话到哪儿了」。
     # 独立 db，与 Checkpoint / memories / 冷存储分开。
-    rolling_state_store = RollingStateStore("rolling.db")
+    rolling_state_store = RollingStateStore(migrate_legacy_db("rolling.db"))
 
     agent = create_agent(
         model=model,

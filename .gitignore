@@ -4,7 +4,9 @@ __pycache__/
 # SQLite WAL 模式的附属文件（agent.db-shm / agent.db-wal）
 *.db-shm
 *.db-wal
-# 本地模型缓存（约 1.2GB，含 embedding 与 reranker）
+# 运行时数据目录（checkpoint / 冷存储 / 滚动状态）
+.agent_data/
+# 本地模型缓存（约 1.1GB，embedding + 可选 reranker）
 .models/
 .idea/
 venv/

@@ -100,3 +100,19 @@
     `create_coding_tools()` 的返回列表、`CONFIRM_TOOLS`（若为写操作）、
     `evals` 里的工具数量断言。漏一处就会出现「工具存在但没注册」
     或「注册了但没确认」。
+25.断言要测**行为**，不要测**结构**。
+    `hasattr(x, "f")` / `f is not None` 这类检查，实现被短路时毫无作用。
+    实测教训：两条假保护
+      - 只断言 `hasattr(is_installed_as_package)` —— 把检测改成
+        `if False` 照样通过，装进 site-packages 会拿库目录当工作区
+      - 只断言「当前选了 bash」 —— 把 `raise` 改成 `if False` 也通过，
+        缺 bash 时会静默退回 PowerShell
+    正确做法：**实际驱动那条分支**。模拟模块在 site-packages、
+    模拟 `shutil.which` 返回 None，看是否真的抛错。
+26.本地数据库路径**不能用相对路径**。别人从别的目录启动会在那儿
+    新建空库，表现为「历史全丢了」。
+    统一放工作区下的 `.agent_data/`，并且**迁移旧库时要数行数**：
+    `MemoryStore.__init__` 会先建表，只判断「有没有表」会误判为空而跳过迁移。
+27.改默认配置（尤其影响下载量的）要在**启动/文档里说清**，
+    并提供环境变量开关。实测：`enable_rerank` 默认开启会让用户
+    多下 1077MB，而主流 coding agent 根本不用重排。
