@@ -235,6 +235,7 @@ def eval_desktop_app(r) -> None:
 
     _eval_readonly_workspace(r)
     _eval_concurrent_turns(r)
+    _eval_disconnect_lock_release(r)
 
 
 # --- ① 设置与连接测试 ---
@@ -612,5 +613,41 @@ def _eval_concurrent_turns(r) -> None:
         if not ok:
             r.fail(f"并发未被拒绝：{status}")
         r.suite("并发第二轮被拒(409)", ok)
+    finally:
+        env.stop()
+
+
+def _eval_disconnect_lock_release(r) -> None:
+    """客户端中途断开后，锁必须释放（否则刷新页面一次就永久 409）。
+
+    实测踩过的真 bug：SSE 的 generator finally 依赖 uvicorn 关闭流，
+    但客户端断开后 uvicorn 未必 close 一个没人读的流 ——
+    TURN_LOCK 永久泄漏，之后所有请求 409，只能重启进程。
+    修复：worker 线程结束时也释放锁（幂等），另有 10 分钟宽限期兜底。
+    """
+    env = DeskEnv()
+    try:
+        env.fake.push({"text": "断开测试。" * 10})
+        # 发起后立刻断开（复刻刷新页面 / 关浏览器）
+        try:
+            with httpx.Client(timeout=0.8) as c:
+                with c.stream("POST", env.url + "/api/chat",
+                              json={"session_id": "t-drop", "message": "q"}
+                              ) as resp:
+                    resp.iter_bytes()
+        except Exception:
+            pass  # 读超时即断开，正是要的效果
+
+        # 等 worker 跑完（本地假 LLM 秒回）
+        time.sleep(2.0)
+
+        env.fake.push({"text": "恢复。"})
+        with httpx.Client(timeout=30.0) as c:
+            resp = c.post(env.url + "/api/chat",
+                          json={"session_id": "t-drop2", "message": "again"})
+        ok = resp.status_code == 200
+        if not ok:
+            r.fail(f"断开后锁未释放：{resp.status_code} {resp.text[:120]}")
+        r.suite("断开后锁释放", ok)
     finally:
         env.stop()

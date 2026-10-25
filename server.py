@@ -255,8 +255,7 @@ class Runtime:
 _runtime: Runtime | None = None
 _runtime_lock = threading.RLock()
 
-# 同一时刻只允许一轮；第二个请求直接 409。
-TURN_LOCK = threading.Lock()
+# 单轮状态（锁本体与泄漏自愈逻辑定义在 _start_turn 旁边，见 TURN_STALE_SECONDS）
 _turn_state: dict = {"session": "", "cancel": threading.Event()}
 
 
@@ -451,18 +450,29 @@ def _run(payload, config: dict, ctx, runtime: Runtime):
                 put("error", {"message": (
                     "模型接口鉴权失败。请检查设置里的 API key 与 base_url。"),
                     "detail": str(exc)[:500]})
-            elif "connect" in str(exc).lower():
+            elif "connect" in str(exc).lower() or _is_transient_network(exc):
                 # 网络抖动很常见（尤其在国内直连境外 API），
                 # 原始异常只有 "Connection error."，对用户毫无意义。
+                # retriable 让前端显示「重试」按钮 —— 免得重新打一遍字。
                 put("error", {"message": (
                     "连不上模型接口。检查网络 / base_url，"
-                    "或换个中转地址后重试。历史已保留，可以再发一次。"),
+                    "或换个中转地址后重试。"),
+                    "retriable": True,
                     "detail": str(exc)[:500]})
+            elif "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+                put("error", {"message": "模型接口超时，稍后可以重试。",
+                              "retriable": True,
+                              "detail": str(exc)[:500]})
             else:
                 put("error", {"message": f"{name}: {exc}",
                               "detail": str(exc)[:800]})
         finally:
             events.put(None)
+            # **worker 结束本身就应释放锁**：不能只依赖 generator 的
+            # finally —— 客户端断开后 uvicorn 未必 close 那个没人读的
+            # 流，实测锁会永久泄漏（刷新页面一次后续全 409）。
+            # 重复释放是幂等的（_finish_turn 内部有 locked() 检查）。
+            _finish_turn()
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -577,12 +587,34 @@ def _is_transient_network(exc: Exception) -> bool:
     return any(marker in text for marker in _TRANSIENT_MARKERS)
 
 
+# 同一时刻只允许一轮；第二个请求直接 409。
+TURN_LOCK = threading.Lock()
+_turn_state: dict = {"session": "", "cancel": threading.Event()}
+# 本轮开始的时间戳。用于「锁泄漏自愈」：客户端断开后 generator 的
+# finally 可能永远不执行（uvicorn 不一定会 close 一个没人读的流，
+# 实测：刷新页面一次，之后所有请求永远 409，只能重启进程）。
+# 兜底：新一轮请求到来时，若上一轮已超过宽限期，视为泄漏并回收。
+_turn_started_at: list[float] = [0.0]
+TURN_STALE_SECONDS = 600.0   # 10 分钟：远超任何一轮的正常时长
+
+
 def _start_turn() -> None:
-    if not TURN_LOCK.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="上一轮还在运行。等它结束，或先点「停止」。",
-        )
+    if TURN_LOCK.locked():
+        held = time.time() - _turn_started_at[0]
+        if held > TURN_STALE_SECONDS:
+            # 泄漏自愈：客户端早没了。取消标记 + 强制释放。
+            _turn_state["cancel"].set()
+            try:
+                TURN_LOCK.release()
+            except RuntimeError:
+                pass
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail="上一轮还在运行。等它结束，或先点「停止」。",
+            )
+    TURN_LOCK.acquire(blocking=False)
+    _turn_started_at[0] = time.time()
     _turn_state["cancel"] = threading.Event()
 
 

@@ -6,7 +6,10 @@
 <title>Agent Desk</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⌘</text></svg>" />
 <style>
-  :root{
+  /* 主题：三态（auto / light / dark），data-theme 挂在 <html> 上。
+     之前只有 prefers-color-scheme 一条路 —— 用户无法手选，
+     白天系统是浅色、晚上想深色只能去改系统设置。 */
+  :root, html[data-theme="dark"]{
     --bg:#0f1115; --bg-2:#161920; --bg-3:#1d212a; --line:#262b36;
     --fg:#e6e9ef; --fg-dim:#9aa3b2; --fg-mute:#6b7383;
     --accent:#7c9cff; --accent-2:#5b7cfa;
@@ -16,8 +19,14 @@
     --mono:ui-monospace,SFMono-Regular,"Cascadia Mono","JetBrains Mono",Consolas,monospace;
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
   }
+  html[data-theme="light"]{
+    --bg:#f7f8fa; --bg-2:#ffffff; --bg-3:#f0f2f6; --line:#e2e6ee;
+    --fg:#1b2130; --fg-dim:#5b6474; --fg-mute:#8a93a3;
+    --accent:#3b5bdb; --accent-2:#2f4bc4;
+    --user-bg:#e8efff; --tool-bg:#f3f5f9;
+  }
   @media (prefers-color-scheme: light){
-    :root{
+    html:not([data-theme]), html[data-theme="auto"]{
       --bg:#f7f8fa; --bg-2:#ffffff; --bg-3:#f0f2f6; --line:#e2e6ee;
       --fg:#1b2130; --fg-dim:#5b6474; --fg-mute:#8a93a3;
       --accent:#3b5bdb; --accent-2:#2f4bc4;
@@ -49,7 +58,7 @@
   .brand .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);
     box-shadow:0 0 0 3px rgba(74,222,128,.15)}
   .brand .dot.off{background:var(--err);box-shadow:0 0 0 3px rgba(248,113,113,.15)}
-  .brand small{margin-left:auto;color:var(--fg-mute);font-weight:400;font-size:11px}
+  .brand small{margin-left:auto;color:var(--fg-mute);font-weight:400;font-size:12px}
   .new-chat{
     margin:4px 12px 10px;padding:9px 12px;border-radius:10px;
     background:var(--accent);border:1px solid transparent;color:#fff;
@@ -67,12 +76,13 @@
   .sess .badge{font-size:10px;padding:1px 5px;border-radius:6px;
     background:var(--warn);color:#3a2a00;font-weight:700}
   .sess .del{opacity:0;border:0;background:transparent;cursor:pointer;
-    color:var(--fg-mute);font-size:14px;padding:2px 4px;border-radius:5px}
+    color:var(--fg-mute);font-size:12px;padding:2px 6px;border-radius:5px}
   .sess:hover .del{opacity:1}
   .sess .del:hover{color:var(--err);background:var(--bg)}
+  .sess .del.danger{color:#fff;background:var(--err);opacity:1;font-size:11.5px}
   .side-foot{border-top:1px solid var(--line);padding:10px 12px;display:flex;
     flex-direction:column;gap:8px}
-  .ws{font-size:11px;color:var(--fg-mute);word-break:break-all;line-height:1.4}
+  .ws{font-size:12px;color:var(--fg-mute);word-break:break-all;line-height:1.4}
   .side-foot button{
     padding:8px 10px;border-radius:9px;border:1px solid var(--line);
     background:var(--bg-3);cursor:pointer;text-align:left;
@@ -89,7 +99,7 @@
     background:transparent;cursor:pointer;display:grid;place-items:center;color:var(--fg-dim)}
   #topbar .icon:hover{color:var(--fg);border-color:var(--accent)}
   #title{flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .chip{font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);
+  .chip{font-size:12px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);
     color:var(--fg-dim);background:var(--bg-3);max-width:40%;overflow:hidden;
     text-overflow:ellipsis;white-space:nowrap}
   #banner{
@@ -125,6 +135,26 @@
   .md h1,.md h2,.md h3{margin:14px 0 8px;line-height:1.35}
   .md blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid var(--line);
     color:var(--fg-dim)}
+  /* 代码块外壳：语言条 + 复制按钮 */
+  .md .codeblock{margin:8px 0;border:1px solid var(--line);border-radius:10px;
+    overflow:hidden;background:var(--bg-3)}
+  .md .codeblock .cb-bar{display:flex;align-items:center;justify-content:space-between;
+    padding:5px 10px;border-bottom:1px solid var(--line);background:var(--bg-2)}
+  .md .codeblock .cb-lang{font-family:var(--mono);font-size:11.5px;color:var(--fg-mute);
+    text-transform:lowercase}
+  .md .codeblock pre{border:0;border-radius:0;margin:0}
+  .cb-copy{border:1px solid var(--line);background:var(--bg-3);color:var(--fg-dim);
+    border-radius:6px;padding:2px 10px;font-size:11.5px;cursor:pointer}
+  .cb-copy:hover{color:var(--fg);border-color:var(--accent)}
+  .cb-copy.done{color:var(--ok);border-color:var(--ok)}
+  /* 表格 */
+  .md table{border-collapse:collapse;margin:8px 0;font-size:13px;display:block;
+    overflow-x:auto;max-width:100%}
+  .md th,.md td{border:1px solid var(--line);padding:5px 12px;text-align:left}
+  .md th{background:var(--bg-3);font-weight:600}
+  .md tr:nth-child(even) td{background:var(--bg-2)}
+  .md a{color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent)}
+  .md a:hover{border-bottom-style:solid}
 
   /* 工具卡片 */
   .tool{
@@ -137,9 +167,14 @@
     flex:1;font-family:var(--mono);font-size:11.5px;color:var(--fg-mute);
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   }
-  .tool-head .state{font-size:11px;padding:1px 7px;border-radius:999px;
+  .tool-head .state{font-size:12px;padding:1px 7px;border-radius:999px;
     border:1px solid var(--line);color:var(--fg-dim)}
-  .tool-head .state.run{color:var(--warn);border-color:#5c4a12}
+  .tool-head .state.run{color:var(--warn);border-color:#5c4a12;
+    animation:pulse 1.2s ease-in-out infinite}
+  @keyframes pulse{
+    0%,100%{opacity:1}
+    50%{opacity:.45}
+  }
   .tool-head .state.err{color:var(--err);border-color:#5c2222}
   .tool-head .state.ok{color:var(--ok);border-color:#1f4530}
   .tool-body{display:none;border-top:1px solid var(--line);padding:10px 12px;
@@ -218,7 +253,7 @@
     padding:8px 14px;cursor:pointer;color:var(--err);font-weight:600}
   .hintline{display:flex;gap:12px;align-items:center;margin-top:6px;
     color:var(--fg-mute);font-size:11.5px;padding:0 4px}
-  .hintline kbd{font-family:var(--mono);font-size:10.5px;border:1px solid var(--line);
+  .hintline kbd{font-family:var(--mono);font-size:12px;border:1px solid var(--line);
     border-bottom-width:2px;border-radius:4px;padding:0 4px;background:var(--bg-3)}
 
   /* 设置面板 */
@@ -297,6 +332,7 @@
     <button class="icon" id="toggleSide" title="收起/展开侧栏">☰</button>
     <div id="title">新会话</div>
     <div class="chip" id="wsChip">—</div>
+    <button class="icon" id="themeToggle" title="切换主题（跟随系统 / 浅色 / 深色）">◐</button>
     <button class="icon" id="openSettings2" title="设置">⚙</button>
   </div>
   <div id="banner"></div>
@@ -332,7 +368,7 @@
 <div id="settings-scrim"></div>
 <div id="settings">
   <div class="panel">
-    <h2>设置 <button class="x" id="closeSettings">✕</button></h2>
+    <h2>设置 <button class="x" id="closeSettings" title="关闭（Esc）" aria-label="关闭设置">✕</button></h2>
     <div class="body">
       <div class="field">
         <label>模型接口地址（OpenAI 兼容）</label>
@@ -435,12 +471,22 @@ function esc(s) {
 
 function renderMarkdown(text) {
   const blocks = [];
-  let src = String(text).replace(/```([\w-]*)\n([\s\S]*?)```/g, (m, lang, code) => {
-    blocks.push(`<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`);
-    return `\u0000${blocks.length - 1}\u0000`;
+  // 代码块：带语言标签和复制按钮（coding agent 的核心场景 ——
+  // 模型给的补丁/命令要能一键拿走）
+  let src = String(text).replace(/```([\w+-]*)\n?([\s\S]*?)```/g, (m, lang, code) => {
+    const i = blocks.length;
+    blocks.push(
+      `<div class="codeblock" data-idx="${i}">` +
+      `<div class="cb-bar"><span class="cb-lang">${esc(lang || "text")}</span>` +
+      `<button class="cb-copy" data-idx="${i}" type="button">复制</button></div>` +
+      `<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre></div>`);
+    return `\u0000${i}\u0000`;
   });
   src = esc(src);
   src = src.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  // 链接：显式 http(s)，新窗口打开（本地页面不该被导航走）
+  src = src.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+                    '<a href="$2" target="_blank" rel="noopener">$1</a>');
   src = src.replace(/^### (.*)$/gm, "<h3>$1</h3>")
            .replace(/^## (.*)$/gm, "<h2>$1</h2>")
            .replace(/^# (.*)$/gm, "<h1>$1</h1>");
@@ -449,12 +495,47 @@ function renderMarkdown(text) {
            .replace(/<\/ul>\s*<ul>/g, "");
   src = src.replace(/^&gt; (.*)$/gm, "<blockquote>$1</blockquote>");
   src = src.split(/\n{2,}/).map((p) => {
-    if (/^\s*<(h\d|ul|ol|pre|blockquote)/.test(p)) return p;
+    if (/^\s*<(h\d|ul|ol|pre|blockquote|div class="codeblock")/.test(p)) return p;
+    // 表格：| a | b | 两行以上且第二行是分隔线 → <table>。
+    // 之前直接显示管道符原文，模型输出对比表/清单时完全没法读。
+    if (/^\s*\|/.test(p)) {
+      const lines = p.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (lines.length >= 2 && /^\|[\s:|-]+\|?$/.test(lines[1])) {
+        const parse = (l) => l.replace(/^\||\|$/g, "").split("|")
+          .map((c) => c.trim());
+        const head = parse(lines[0]);
+        const rows = lines.slice(2).map(parse);
+        let html = "<table><thead><tr>" +
+          head.map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+        for (const row of rows) {
+          html += "<tr>" + head.map((_, i) =>
+            `<td>${row[i] ?? ""}</td>`).join("") + "</tr>";
+        }
+        return html + "</tbody></table>";
+      }
+    }
     return `<p>${p.replace(/\n/g, "<br>")}</p>`;
   }).join("");
   src = src.replace(/\u0000(\d+)\u0000/g, (m, i) => blocks[+i]);
   return src;
 }
+
+/* 复制按钮：事件委托（气泡内容会被整段 innerHTML 重写，逐个绑会丢） */
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest(".cb-copy");
+  if (!btn) return;
+  const block = btn.closest(".codeblock");
+  const code = block && block.querySelector("code");
+  if (!code) return;
+  navigator.clipboard.writeText(code.textContent).then(() => {
+    btn.textContent = "已复制";
+    btn.classList.add("done");
+    setTimeout(() => { btn.textContent = "复制"; btn.classList.remove("done"); }, 1500);
+  }).catch(() => {
+    btn.textContent = "复制失败";
+    setTimeout(() => { btn.textContent = "复制"; }, 1500);
+  });
+});
 
 /* ---------------- 渲染组件 ---------------- */
 function addRow(cls) {
@@ -648,6 +729,7 @@ async function streamTurn(path, payload, opts) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (_) {}
     endAssistant();
+    removeThinking();   // 409/错误路径也要清掉「思考中」，否则永远转圈
 
     // 409 pending_approval：这个会话挂着写操作等确认。
     // 笼统报「请求失败」会让用户以为坏了 —— 其实把审批卡弹出来就能继续。
@@ -750,6 +832,24 @@ function handleEvent(event, data, onApproval) {
         d.appendChild(el("pre", "tool-body", data.detail));
         $("stream").appendChild(d);
       }
+      // 可重试的错误给一键重试：网络抖动/超时后不用重新打字。
+      // retriable 由 server 端标注（连接类/超时类），鉴权错误不标。
+      if (data.retriable && S.lastSent) {
+        const row = el("div", "sys");
+        const btn = el("button", "btn", "重试");
+        btn.style.cssText = "padding:5px 14px;font-size:12px;margin-top:6px";
+        btn.onclick = () => {
+          row.remove();
+          const retry = S.lastSent;
+          S.lastSent = null;
+          userBubble(retry);
+          addThinking();
+          streamTurn("/api/chat",
+                     { session_id: S.sessionId, message: retry });
+        };
+        row.appendChild(btn);
+        $("stream").appendChild(row);
+      }
       break;
   }
   scrollBottom();
@@ -780,6 +880,7 @@ async function send() {
   localStorage.setItem("agentdesk.session", S.sessionId);
 
   showEmpty(false);
+  S.lastSent = text;   // 供失败后的「重试」按钮使用
   userBubble(text);
   addThinking();
   $("title").textContent = text.slice(0, 40);
@@ -843,11 +944,23 @@ function renderSessions(list) {
     const row = el("div", "sess" + (s.id === S.sessionId ? " active" : ""));
     row.appendChild(el("span", "t", s.title || "新会话"));
     if (s.pending) row.appendChild(el("span", "badge", "待确认"));
+    // 删除用「两次点击」确认，不用原生 confirm()：
+    // 它是阻塞式系统弹窗，和页面风格割裂，还会打断输入法。
     const del = el("button", "del", "✕");
     del.title = "删除会话";
     del.onclick = async (e) => {
       e.stopPropagation();
-      if (!confirm("删除这个会话？（长期记忆与历史检索保留）")) return;
+      if (del.dataset.armed !== "1") {
+        del.dataset.armed = "1";
+        del.textContent = "确认?";
+        del.classList.add("danger");
+        setTimeout(() => {
+          del.dataset.armed = "";
+          del.textContent = "✕";
+          del.classList.remove("danger");
+        }, 2500);
+        return;
+      }
       try {
         await api("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
         if (s.id === S.sessionId) newChat();
@@ -1067,11 +1180,11 @@ async function browse(path) {
     const up = el("div", "up", "↩ 上一级：" + d.parent);
     up.onclick = () => browse(d.parent);
     list.appendChild(up);
-    const home = el("div", "up", "⌂ 用户目录");
+    const home = el("div", "up", "→ 用户目录");
     home.onclick = () => browse(d.home);
     list.appendChild(home);
     for (const sub of d.dirs.slice(0, 300)) {
-      const row = el("div", "d", "📁 " + sub.name);
+      const row = el("div", "d", "▸ " + sub.name);
       row.onclick = () => browse(sub.path);
       list.appendChild(row);
     }
@@ -1097,6 +1210,28 @@ document.querySelectorAll("#empty .c").forEach((card) => {
 $("toggleSide").onclick = () => $("sidebar").classList.toggle("hidden");
 $("openSettings").onclick = openSettings;
 $("openSettings2").onclick = openSettings;
+
+/* 主题三态循环：auto → light → dark，存 localStorage。
+   只改 <html data-theme>，CSS 变量自动跟着换。 */
+const THEMES = ["auto", "light", "dark"];
+const THEME_ICON = { auto: "◐", light: "☀", dark: "☾" };
+const THEME_NAME = { auto: "跟随系统", light: "浅色", dark: "深色" };
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  localStorage.setItem("agentdesk.theme", theme);
+  const btn = $("themeToggle");
+  if (btn) {
+    btn.textContent = THEME_ICON[theme] || "◐";
+    btn.title = `主题：${THEME_NAME[theme]}（点击切换）`;
+  }
+}
+applyTheme(localStorage.getItem("agentdesk.theme") || "auto");
+$("themeToggle").onclick = () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "auto";
+  const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+  applyTheme(next);
+  toast(`主题：${THEME_NAME[next]}`);
+};
 $("closeSettings").onclick = closeSettings;
 $("cancelSettings").onclick = closeSettings;
 $("settings-scrim").onclick = closeSettings;

@@ -1998,6 +1998,22 @@ agent_mvp.py       模型 + 工具 + 中间件纵横（与 CLI 完全相同的�
 | 工作区只读时 `makedirs` 抛 PermissionError | `/api/health` 直接 500，页面打开了但点不动 | 探测写入失败 → 降级到 `%LOCALAPPDATA%/AgentDesk/workspaces/<hash>`，并在页面顶部提示 |
 | 打包后找不到 `web/` | 页面 404 | `_resource_dir()` 依次查 `sys._MEIPASS` / 模块目录 / `_internal` / exe 目录 |
 | PyInstaller spec 里用 `__file__` | `NameError: name '__file__' is not defined` | spec 由 exec 运行，必须用 `SPECPATH` |
+| **SSE 锁依赖 generator 的 finally** | 客户端断开（刷新页面）后 uvicorn 不 close 没人读的流 → `TURN_LOCK` 永久泄漏 → 之后所有请求 409，只能重启 | worker 线程结束时也释放锁（幂等）+ 10 分钟宽限期自愈（`TURN_STALE_SECONDS`）；评估样本「断开后锁释放」守住 |
+| 前端 409/错误路径不清 thinking | 请求被拒后页面永远转圈「思考中」 | `streamTurn` 的非 2xx 分支补 `removeThinking()` |
+
+### 19.3.1 前端渲染增强（2026-10-25）
+
+模型输出里最常见的三样东西，第一版渲染器都不支持：
+
+| 增强 | 之前 | 现在 |
+|---|---|---|
+| 表格 | 管道符原文 `\| a \| b \|` 一行行堆着 | `<table>`（表头/斑马纹/横向滚动） |
+| 代码块 | 裸 `<pre>`，不知道是什么语言 | 语言标签 + **一键复制**按钮（事件委托绑定，内容重写不丢） |
+| 链接 | 纯文本 | 可点、新窗口打开、`rel="noopener"` |
+| 主题 | 只能跟随系统 | **三态切换**（◐ 跟随系统 / ☀ 浅色 / ☾ 深色），localStorage 持久化，`html[data-theme]` 驱动 CSS 变量 |
+| 失败恢复 | 网络错误后重新打字 | server 标注 `retriable`（连接/超时类），前端出「重试」按钮 |
+| 删除确认 | 原生 `confirm()` 阻塞弹窗 | 两次点击式行内确认（✕ → 确认?，2.5 秒超时复位） |
+| 可读性 | 11px 小字 15 处、图标按钮无 title | 字号下限 12px、emoji 图标换文本符号、按钮补 title/aria-label |
 
 ### 19.4 两个流的分工
 
