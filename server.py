@@ -1041,6 +1041,26 @@ if os.path.isdir(WEB_DIR):
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
+@app.get("/tokens.css")
+def tokens_css():
+    """设计令牌。页面用 `@import url("./tokens.css")` 引入，
+    浏览器会解析成站点根路径，所以必须在这里直接提供 ——
+    否则 404，整页退回浏览器默认样式（重设计后实测踩过）。"""
+    return _css_file("tokens.css")
+
+
+@app.get("/base.css")
+def base_css():
+    return _css_file("base.css")
+
+
+def _css_file(name: str):
+    path = os.path.join(WEB_DIR, name)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"缺少 web/{name}")
+    return FileResponse(path, media_type="text/css; charset=utf-8")
+
+
 @app.get("/")
 def index():
     path = os.path.join(WEB_DIR, "index.html")

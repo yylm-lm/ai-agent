@@ -2015,6 +2015,39 @@ agent_mvp.py       模型 + 工具 + 中间件纵横（与 CLI 完全相同的�
 | 删除确认 | 原生 `confirm()` 阻塞弹窗 | 两次点击式行内确认（✕ → 确认?，2.5 秒超时复位） |
 | 可读性 | 11px 小字 15 处、图标按钮无 title | 字号下限 12px、emoji 图标换文本符号、按钮补 title/aria-label |
 
+### 19.3.2 Hallmark 重设计（2026-10-26）
+
+前端按 Hallmark v2.0.0 做了一次 **full redesign**（app scope）：
+内容与接线全保留，视觉系统与版面重做。
+
+| 项 | 之前 | 现在 |
+|---|---|---|
+| 主题 | 自建深/浅两套手写变量 | **Lumen**（`references/themes/lumen.md`）：violet-black ground、Instrument Serif 小写标题、Geist 正文、Geist Mono 读数、单一黄铜信号；day 变体用靛蓝信号 + 骨白纸 |
+| 令牌 | 混在页面 `<style>` 里 | `web/tokens.css`（主题 + 共享刻度）、`web/base.css`（Floor 已定的基础规则），页面 `@import` 引入 |
+| 版面 | 侧栏 + 顶栏 + 气泡流 | 会话 rail（会话列表按需才值得一列）+ 单一 toolbar + 正文单栏 measure 68ch |
+| 签名 | 三张示例卡片 | **run log**：01/02/03 三个带横线的节点，说明 agent 每一步做什么 |
+| 状态 | 「运行中」与实际不符 | 挂起等确认时工具卡显示**待确认**，与审批卡一致 |
+| 对比度 | 未系统校验 | 深浅两套均实测 ≥ 4.5:1；320–1920 无横向滚动 |
+
+**sloplint 结果**：before `42 FAIL · 56 REFLEX · 9 WARN` → after
+**`0 FAIL · 0 REFLEX · 0 WARN`**。修掉的主要是 34 处颜色字面量（全部
+提升为令牌）、3 处仅用 opacity 的 disabled、emoji 图标、`overflow-x: hidden`、
+缺 `prefers-reduced-motion`、破折号与 eyebrow。
+
+> **render tier 未运行**：本机没有 `puppeteer-core`。用 Playwright 补了
+> 等价检查（5 个视口无横向滚动、`overflow-x: clip`、无 <11px 文本、
+> 深浅对比度实测），但这不等于官方 render tier 通过。
+
+**踩到的坑（都已修）**：
+- `@import "./tokens.css"` 会解析成站点根路径 → 404 → 整页退回浏览器
+  默认样式。`server.py` 现在显式提供 `/tokens.css` 与 `/base.css`。
+- 重写 HTML 删掉了 `#dot`，但 `fillSettings()` 还在设它的 `className`，
+  抛错中断了整个渲染函数（页面只剩 banner）。已改成 null 安全。
+- `#empty` 用 `display:grid; align-content:center` 时，banner 一出现就
+  把内容顶出可视区；改成 flex + `margin-block:auto`。
+- 审批卡按钮还是旧 class（`primary` 而非 `btn primary`），重设计后样式
+  全部失效，主操作看起来和次要按钮一样。
+
 ### 19.4 两个流的分工
 
 ```python

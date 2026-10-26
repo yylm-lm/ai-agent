@@ -1,0 +1,19 @@
+[
+ {
+  "mode": "redesign",
+  "depth": "full",
+  "scope": "app",
+  "shape": "app screen",
+  "theme": "Lumen (deal 2/3)",
+  "hero": "none (app shell)",
+  "nav": "kept shell: one toolbar over the transcript, sessions as a rail",
+  "footer": "none (app shell)",
+  "imagery": "none: the run log is the signature",
+  "sections": "rail, toolbar, empty (run log), transcript, composer, settings",
+  "signature": "the run log: each step a ruled node with its own line",
+  "axes": "dark/roman-serif/warm",
+  "waived": "",
+  "prompt": "desktop agent chat app: stream model output, approve file writes, pick a project directory",
+  "date": "2026-10-26"
+ }
+]

@@ -14,3 +14,5 @@ venv/
 build/
 dist/
 *.spec.bak
+# Hallmark 重设计的对照记录（before.txt / log.json 是可读的决策依据，保留）
+.hallmark/*.png
