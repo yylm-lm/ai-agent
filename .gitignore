@@ -16,3 +16,5 @@ dist/
 *.spec.bak
 # Hallmark 重设计的对照记录（before.txt / log.json 是可读的决策依据，保留）
 .hallmark/*.png
+# autopilot 的步骤状态（机器本地状态，不该入库）
+.autopilot_state.json

@@ -98,6 +98,19 @@ assert len(x) == EXPECTED    # 错：常量改了期望跟着变，等于没测
 
 ### 5. 每完成一小步就提交
 
+**无人值守时，不要手动 `git commit`，走 autopilot：**
+
+```powershell
+.\venv\Scripts\python.exe tools\autopilot.py begin <步骤名>
+# ... 干活 ...
+.\venv\Scripts\python.exe tools\autopilot.py end <步骤名> --message "<英文一句话>"
+```
+
+`end` 会先校验（评估 + 冻结阈值 + 仓库卫生 + 密钥扫描），
+**通过才提交，失败不提交**。详见 `AUTOPILOT.md`。
+
+有人盯着时可以手动提交：
+
 ```powershell
 git commit -m "<英文，一句话说清做了什么>"
 ```
@@ -127,7 +140,7 @@ git commit -m "<英文，一句话说清做了什么>"
 
 ## 怎么喂给 GLM
 
-### 单批次模式（推荐）
+### 有人盯着时：单批次模式
 
 ```
 <粘贴 tasks/A-code-index.md 全文>
@@ -136,10 +149,10 @@ git commit -m "<英文，一句话说清做了什么>"
 补充上下文：
 - 当前工作目录：D:\game\study
 - 评估命令：.\venv\Scripts\python.exe evals\run_evals.py
-- 基线：155/155 通过
+- 基线：172/172 通过
 ```
 
-### 子任务模式（更稳）
+### 有人盯着时：子任务模式（更稳）
 
 批次 A 有 A0–A5 六个子任务，**逐个喂**比一次性喂强：
 
@@ -151,6 +164,38 @@ git commit -m "<英文，一句话说清做了什么>"
 
 **为什么拆开**：一次性做 6 个子任务，GLM 容易在中间某步走偏，
 而你要等 45% 的 token 花完才发现。
+
+### 无人值守（global 模式）
+
+**开头必须加这一段：**
+
+```
+<粘贴 tasks/AUTOPILOT.md 全文>
+
+---
+本轮任务（只做这一批，做完停下）：
+
+<粘贴 tasks/B-ci.md 全文>
+
+---
+补充上下文：
+- 当前工作目录：D:\game\study
+- 基线：172/172 通过
+- 每一步都必须用 tools\autopilot.py begin / end 包裹
+- end 返回非 0 就是没做成，不许用 git commit 绕过
+- 连续 2 次 end 失败必须 rollback 并跳到下一步
+```
+
+**无人值守与有人盯着的三个区别：**
+
+| 项 | 有人盯着 | 无人值守 |
+|---|---|---|
+| 提交方式 | `git commit` | **必须** `autopilot end` |
+| 卡住时 | 停下来问 | 连续 2 次失败 → `rollback` → 跳下一步 |
+| 做完一批 | 直接问下一步 | **停下等确认**，不要自动开始下一批 |
+
+**为什么做完一批要停**：批次之间有依赖（A 依赖 B 的 CI 先跑通），
+而且每批结束后你要看 `git log` 才知道它到底做了什么。
 
 ---
 

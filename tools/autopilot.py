@@ -100,8 +100,22 @@ def head_sha() -> str:
 
 
 def worktree_dirty() -> bool:
+    """工作区是否有**需要关心的**未提交改动。
+
+    必须排除状态文件本身 —— 它是 autopilot 自己写的，
+    不算「代码改动」。否则会出现死循环：
+        rollback → 状态文件变脏 → begin 被拒 → 卡死
+    实测踩过这个 bug：回滚后永远无法开始新步骤。
+    """
     out = git("status", "--porcelain").stdout
-    return bool(out.strip())
+    for line in out.splitlines():
+        path = line[3:].strip()
+        if not path:
+            continue
+        if os.path.basename(path) == os.path.basename(STATE_FILE):
+            continue
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +153,9 @@ def verify(verbose: bool = True) -> tuple[bool, list[str]]:
     for line in dirty.splitlines():
         path = line[3:].strip()
         base = os.path.basename(path)
+        # 状态文件是 autopilot 自己写的，不算污染
+        if base == os.path.basename(STATE_FILE):
+            continue
         # 临时脚本 / 测试残留
         if base.startswith("_") or base.endswith(".tmp"):
             suspicious.append(path)
