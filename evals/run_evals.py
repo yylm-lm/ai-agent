@@ -102,7 +102,7 @@ class Results:
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/17] 召回（记忆该不该注入）")
+    print("\n[1/18] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 
@@ -164,7 +164,7 @@ def eval_recall(r: Results) -> None:
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/17] 上下文裁剪（prune）")
+    print("\n[2/18] 上下文裁剪（prune）")
 
     cm = ContextManager()
 
@@ -223,7 +223,7 @@ def eval_prune(r: Results) -> None:
 # 套件 3：工具错误分类
 # ---------------------------------------------------------------------------
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/17] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/18] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 
@@ -273,7 +273,7 @@ def eval_compression(r: Results) -> None:
     2026-10 修正：早期实现是「每轮 prune(keep_turns=6) 截断」，
     导致第 7 轮起模型就看不到更早内容。现改为默认全量送模型。
     """
-    print("\n[4/17] 上下文压缩")
+    print("\n[4/18] 上下文压缩")
 
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -466,7 +466,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[12/17] 压缩质量")
+    print("\n[12/18] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -648,7 +648,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/17] 父子块检索")
+    print("\n[5/18] 父子块检索")
 
     import tempfile
 
@@ -867,7 +867,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/17] 分块与高亮")
+    print("\n[6/18] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -968,7 +968,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/17] 注入防护")
+    print("\n[7/18] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -1041,7 +1041,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/17] 压缩后仍可检索")
+    print("\n[8/18] 压缩后仍可检索")
 
     import tempfile
 
@@ -1103,7 +1103,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/17] 滚动状态")
+    print("\n[9/18] 滚动状态")
 
     import tempfile
 
@@ -1248,7 +1248,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[11/17] cursor 推进时机")
+    print("\n[11/18] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -1321,7 +1321,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/17] 热窗口 token 预算")
+    print("\n[10/18] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1492,7 +1492,7 @@ def eval_coding_tools(r: Results) -> None:
     **攻击样本是重点**：只测正常路径等于没测边界。
     这条原则来自 `agent.md`：新样本必须能失败。
     """
-    print("\n[13/17] coding 工具边界")
+    print("\n[13/18] coding 工具边界")
 
     from tools_fs import FileTools, PathError
     from tools_shell import CommandError, ShellTools, check_command
@@ -1669,7 +1669,7 @@ def eval_agent_toolkit(r: Results) -> None:
       git    —— 改错了能回退
       批量确认 —— 改 5 个文件不用按 5 次回车
     """
-    print("\n[15/17] 工具补齐")
+    print("\n[15/18] 工具补齐")
 
     import tempfile
 
@@ -1832,7 +1832,7 @@ def eval_portability(r: Results) -> None:
     三件事：
       工作区可配置且默认正确、数据目录统一、重排默认关闭。
     """
-    print("\n[16/17] 可移植性")
+    print("\n[16/18] 可移植性")
 
     import tempfile
 
@@ -1998,7 +1998,7 @@ def eval_agent_runtime(r: Results) -> None:
       4. 项目说明（AGENTS.md）被加载进 system prompt
       5. 写操作需确认，读操作不拦
     """
-    print("\n[14/17] 运行时健壮性")
+    print("\n[14/18] 运行时健壮性")
 
     import agent_mvp
     from context_manager import (
@@ -2299,6 +2299,20 @@ def main() -> int:
     eval_agent_runtime(r)
     eval_agent_toolkit(r)
     eval_portability(r)
+
+    # 冻结阈值守卫：**必须放在最后一批逻辑套件之前**，
+    # 因为它检查的是「别人有没有为了让测试通过而降低标准」。
+    # 无人值守运行时，这是唯一能挡住这种作弊的机制。
+    try:
+        from guard_frozen import check as check_frozen
+
+        check_frozen(r)
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        r.fail(f"冻结阈值套件崩溃：{type(exc).__name__}: {exc}")
+        r.suite("冻结阈值套件可运行", False)
 
     # 桌面 app（server.py + web）离线全功能评估。
     # 放最后：它要起真 uvicorn + 假 LLM 服务，是全套里最重的一块。
