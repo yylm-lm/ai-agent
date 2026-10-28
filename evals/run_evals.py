@@ -1569,6 +1569,41 @@ def eval_coding_tools(r: Results) -> None:
             # 不该走到这里：内容唯一时不应触发唯一性错误
             r.fail(f"read-before-edit 走了唯一性分支：{str(exc)[:40]}")
         r.suite("read-before-edit", ok_rbe)
+
+        # --- write_file 的 read-before-edit ---
+        #
+        # **这是独立的一处检查**，不能靠上面那条覆盖。
+        # 实测踩过：破坏 `write_file` 里的守卫后评估集仍然全绿，
+        # 因为上面只测了 `patch_file` 的守卫（tools_fs.py 第 530 行），
+        # 而 `write_file` 用的是另一处（第 492 行）。
+        # 两个函数的保护逻辑是分开写的，必须分别测。
+        wbe_file = os.path.join(tmpdir, "wbe.txt")
+        rel_wbe = os.path.relpath(wbe_file, fs.workspace)
+        with open(wbe_file, "w", encoding="utf-8") as f:
+            f.write("原有内容\n")
+
+        fs3 = FileTools()
+        ok_wbe = False
+        try:
+            fs3.write_file(rel_wbe, "新内容")
+            r.fail("write_file 未读就覆盖未拒绝")
+        except PathError as exc:
+            ok_wbe = "read_file" in str(exc)
+            if not ok_wbe:
+                r.fail(f"write_file 守卫错误信息不对：{str(exc)[:40]}")
+        except ValueError as exc:
+            r.fail(f"write_file 守卫抛了 ValueError：{str(exc)[:40]}")
+        r.suite("write_file 也要先读", ok_wbe)
+
+        # 读过之后应当允许覆盖（证明守卫不是一律拒绝）
+        fs3.read_file(rel_wbe)
+        ok_wbe_ok = False
+        try:
+            fs3.write_file(rel_wbe, "新内容\n")
+            ok_wbe_ok = True
+        except Exception as exc:  # noqa: BLE001
+            r.fail(f"读过后仍不能覆盖：{type(exc).__name__}: {exc}")
+        r.suite("读过后允许覆盖", ok_wbe_ok)
     finally:
         import shutil
         shutil.rmtree(tmpdir, ignore_errors=True)

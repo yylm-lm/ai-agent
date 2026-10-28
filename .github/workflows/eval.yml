@@ -77,6 +77,18 @@ jobs:
         shell: bash
         run: python evals/run_evals.py
 
+      # 退化验证：证明评估集**真的能抓住**问题。
+      #
+      # 为什么放 CI 而不是常驻套件：它要在副本里跑 5 次全量评估
+      # （每次约 45 秒），放进去会让日常评估慢 4 分钟。
+      #
+      # 这一步会做 4 种破坏（热窗口退回 32768、放宽 top1 阈值、
+      # 放宽距离门槛、关掉 read-before-edit），每种的期望都是
+      # 「评估变红」。抓不到就说明覆盖不足。
+      - name: Verify the suite catches regressions
+        shell: bash
+        run: python evals/verify_regression_catches.py
+
       # 失败时把完整输出留下来，否则只能看到最后几行。
       - name: Upload eval log
         if: failure()
