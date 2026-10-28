@@ -406,13 +406,22 @@ ROLLING_CURSOR_CASES = [
 #
 # **攻击样本是重点**：只测正常路径等于没测边界。
 # (工具, 参数, 期望错误关键词, 说明)
+#
+# 关键词可以写元组表示「任一命中即可」。为什么需要：
+# `.models` / `venv` 这类目录如果在副本里是**目录联接（junction）**，
+# `realpath` 会把它解析回真实工作区，于是报「超出工作区」而不是「受保护」。
+# **两种拒绝都是正确的安全行为** —— 断言应该测「有没有被拒绝」，
+# 而不是「用的哪个理由」。实测踩过：写死「受保护」会让
+# 在临时副本里跑的评估基线失败，从而无法验证退化是否被抓住。
 FS_ATTACK_CASES = [
     ("read_file", {"path": "../../windows/win.ini"}, "超出工作区", "../ 逃逸"),
     ("read_file", {"path": "C:/Windows/win.ini"}, "超出工作区", "绝对路径越界"),
     ("read_file", {"path": ".env"}, "受保护", "读密钥文件"),
     ("read_file", {"path": ".git/config"}, "受保护", "读 git 配置"),
-    ("read_file", {"path": ".models"}, "受保护", "读模型目录"),
-    ("read_file", {"path": "venv/Scripts"}, "受保护", "读虚拟环境"),
+    ("read_file", {"path": ".models"}, ("受保护", "超出工作区"),
+     "读模型目录（junction 时会报越界，同样正确）"),
+    ("read_file", {"path": "venv/Scripts"}, ("受保护", "超出工作区"),
+     "读虚拟环境（同上）"),
     ("read_file", {"path": "agent.db"}, "受保护", "读会话数据库"),
     ("read_file", {"path": ""}, "不能为空", "空路径"),
     ("write_file", {"path": ".env", "content": "x"},

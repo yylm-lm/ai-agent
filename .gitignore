@@ -18,3 +18,5 @@ dist/
 .hallmark/*.png
 # autopilot 的步骤状态（机器本地状态，不该入库）
 .autopilot_state.json
+# 退化验证用的沙箱副本（跑完自动清理；异常中断时可能残留）
+.sandbox/

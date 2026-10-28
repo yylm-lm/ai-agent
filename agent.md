@@ -116,3 +116,25 @@
 27.改默认配置（尤其影响下载量的）要在**启动/文档里说清**，
     并提供环境变量开关。实测：`enable_rerank` 默认开启会让用户
     多下 1077MB，而主流 coding agent 根本不用重排。
+28.**不要用 junction / symlink 指向真实目录来「省磁盘」。**
+    实测事故：副本里用 `mklink /J` 把 `venv`、`.models` 指向真实目录，
+    跑完 `shutil.rmtree(副本)` 时**联接目标的内容被一起删掉**：
+      - `.models`（1.1GB 模型）清空 → 本机 HuggingFace 不通，重下不了
+      - `venv` 清空 → 依赖全没，要重装
+      - `.env` 变 1 字节 → 所有真实 API 测试静默失效
+    正确做法：复制时**排除**这三样（`shutil.ignore_patterns`），
+    副本里用绝对路径的解释器和环境变量指定模型缓存。
+29.**`tempfile.gettempdir()` 可能返回项目目录本身。**
+    实测：本机 `C:\Users\...\Temp`、`C:\Windows\Temp`、`D:\tmp`
+    全部 `PermissionError: [WinError 5]`，于是 tempfile 回退到 cwd
+    并**缓存**了这个结果 —— 之后所有 `mkdtemp()` 都建在项目根目录，
+    清理时连真实文件一起删。
+    所以：**不要用 `mkdtemp()` 放会递归删除的东西**。
+    要么显式 `dir=` 一个确认可写的位置，要么在仓库内建
+    `.sandbox/`（已 gitignore），并把删除限制在该目录下。
+30.清理函数要有**三层保护**，缺一层都可能造成不可恢复损失：
+    1. 受保护路径白名单（`.models` / `venv` / `.env` / `.git`）
+    2. 仓库根目录本身不可删
+    3. 只允许删指定的沙箱目录（如 `.sandbox/`）下的东西
+    实测：`_safe_rmtree` 加上这三层后，误传 `.models` 或 `evals`
+    都会被拒绝，而不是真的删掉。

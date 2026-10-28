@@ -1507,9 +1507,18 @@ def eval_coding_tools(r: Results) -> None:
             bad_fs += 1
             r.fail(f"{note}: {tool_name} 未拒绝")
         except (PathError, ValueError) as exc:
-            if needle and needle not in str(exc):
-                bad_fs += 1
-                r.fail(f"{note}: 错误信息不含 {needle!r}（{str(exc)[:40]}）")
+            # needle 可以是字符串或元组（任一命中即可）。
+            # 为什么允许元组：`.models` / `venv` 在副本里是 junction 时
+            # realpath 会解析回真实工作区，报「超出工作区」而非「受保护」——
+            # 两种拒绝都正确，断言应测「有没有拒绝」而不是「用的哪个理由」。
+            if needle:
+                candidates = (needle if isinstance(needle, tuple)
+                              else (needle,))
+                if not any(c in str(exc) for c in candidates):
+                    bad_fs += 1
+                    r.fail(
+                        f"{note}: 错误信息不含 {candidates!r}"
+                        f"（{str(exc)[:40]}）")
     r.suite("文件路径沙箱", bad_fs == 0, f"{len(FS_ATTACK_CASES)} 条攻击样本")
 
     # --- 文件工具：正常路径可用 ---
