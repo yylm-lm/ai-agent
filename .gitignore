@@ -20,3 +20,5 @@ dist/
 .autopilot_state.json
 # 退化验证用的沙箱副本（跑完自动清理；异常中断时可能残留）
 .sandbox/
+# HuggingFace 元数据缓存（cold_store 会把 HF_HOME 指到这里）
+.hf_home/

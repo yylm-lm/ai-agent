@@ -32,13 +32,43 @@ import numpy as np
 
 # 模型缓存目录：**必须在项目内，不能放 %TEMP%**。
 #
-# 为什么：本机 HuggingFace 连不上（huggingface.co 与 hf-mirror.com 均超时）。
-# 模型一旦被清掉就**无法重新下载**，向量化会永久不可用。
-# 而 fastembed 默认缓存到 %TEMP%/fastembed_cache，任何磁盘清理都可能删掉它。
+# 为什么：fastembed 默认缓存到 %TEMP%/fastembed_cache，
+# 而本机的 %TEMP% 解析会落到项目目录（见 agent.md 第 29 条），
+# 任何清理都可能删掉模型。
 #
-# 实测：模型共约 1.2GB（embedding 95MB + reranker 1129MB）。
+# 实测：embedding 约 91MB（bge-small-zh-v1.5），
+# reranker 约 1077MB（默认不装）。
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CACHE_DIR = os.path.join(_PROJECT_ROOT, ".models", "fastembed_cache")
+
+# ---------------------------------------------------------------------------
+# HuggingFace 下载的环境变量（**必须在 import huggingface_hub 之前设好**）
+#
+# 为什么需要（实测踩过的坑）
+# --------------------------
+# 1. **xet 后端会往 `D:\dsh-data\huggingface\xet\logs\` 写日志**，
+#    在沙箱环境下这一步被拒绝（os error 5），
+#    但错误信息是 `I/O error: 拒绝访问`，完全看不出是日志目录的问题。
+#    关掉 xet 后端（HF_HUB_DISABLE_XET=1）才能正常下载。
+#
+# 2. **huggingface_hub 默认用符号链接**存重复文件，
+#    Windows 没有开发者模式时不支持，同样报 os error 5。
+#    关掉（HF_HUB_DISABLE_SYMLINKS=1）走复制模式。
+#
+# 3. **HF_HOME 要指到项目内**，否则缓存的元数据仍落在
+#    `%USERPROFILE%\.cache\huggingface` 或沙箱不可写的位置。
+#
+# 这些必须用 setdefault：用户显式设了就尊重用户的选择。
+# ---------------------------------------------------------------------------
+_HF_ENV_DEFAULTS = {
+    "HF_HOME": os.path.join(_PROJECT_ROOT, ".hf_home"),
+    "HF_HUB_DISABLE_XET": "1",
+    "HF_HUB_DISABLE_SYMLINKS": "1",
+    "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",
+}
+for _k, _v in _HF_ENV_DEFAULTS.items():
+    os.environ.setdefault(_k, _v)
+
 
 # 相关 / 无关查询的向量距离阈值（bge-small-zh-v1.5 实测）。
 #
