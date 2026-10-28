@@ -1,0 +1,88 @@
+name: evals
+
+# 为什么只有 push 和 pull_request：
+# 不加 schedule —— 评估集是「改动后验证」，定时跑没有意义，
+# 只会白烧 CI 分钟数。
+on:
+  push:
+  pull_request:
+
+jobs:
+  evals:
+    # **必须 Windows**：tools_shell.py 要求 bash，且项目路径逻辑
+    # 是按 Windows 写的（AGENT_WORKSPACE、taskkill 进程树等）。
+    # Linux runner 上 Git Bash 不存在，_pick_shell() 会直接抛错。
+    runs-on: windows-latest
+
+    # 首次要下 91MB embedding 模型 + 装依赖，30 分钟够用。
+    # 超时说明卡在网络上，不是代码问题。
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # 先验证 bash 存在。没有它后面全白跑，
+      # 而且报错信息会很难懂（Python 抛 CommandError，不是 shell 报错）。
+      - name: Verify Git Bash is available
+        shell: bash
+        run: |
+          bash --version
+          echo "BASH=$BASH_VERSION"
+
+      # 模型缓存：91MB，冷缓存要下几分钟。
+      # key 里带模型名，换模型时自动失效（不会用到旧缓存）。
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: .models
+          key: fastembed-bge-small-zh-v1.5-v1
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # **显式验证语义检索可用**，而不是等评估集里那条
+      # 「仅语义可召回」样本失败才发现。
+      # 那条失败信息是「未取回 GC」，看不出根因是模型没下下来。
+      - name: Verify semantic search is available
+        shell: bash
+        run: |
+          python -c "
+          import sys
+          sys.path.insert(0, '.')
+          import os, tempfile
+          from cold_store import ColdStore
+          st = ColdStore(os.path.join(tempfile.mkdtemp(), 'probe.db'))
+          ok = st.semantic_available
+          print(f'semantic_available = {ok}')
+          if not ok:
+              print('模型没加载成功。检查 .models 缓存或网络。')
+              sys.exit(1)
+          "
+
+      # 冻结阈值单独跑一次：它最快，且失败信息最明确
+      # （「阈值被放宽」比「某条检索样本失败」好懂得多）。
+      - name: Frozen thresholds
+        shell: bash
+        run: python evals/guard_frozen.py
+
+      - name: Run eval suite
+        shell: bash
+        run: python evals/run_evals.py
+
+      # 失败时把完整输出留下来，否则只能看到最后几行。
+      - name: Upload eval log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-log
+          path: |
+            *.log
+          if-no-files-found: ignore
