@@ -55,14 +55,25 @@ GUARD = os.path.join(REPO, "evals", "guard_frozen.py")
 # 基础工具
 # ---------------------------------------------------------------------------
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    """跑一条 git 命令。"""
-    return subprocess.run(
+    """跑一条 git 命令。
+
+    **不用 `subprocess.run(check=True)`**：git 会把警告
+    （如 "LF will be replaced by CRLF"）写到 stderr，
+    而 `check=True` 只看返回码 —— 但某些 Python 版本上
+    `CalledProcessError` 的触发与输出捕获组合会误报
+    （实测 `git add -A` 返回 0 却抛了 128）。
+    所以这里自己判返回码，失败时抛出带完整输出的异常。
+    """
+    proc = subprocess.run(
         ["git", *args], cwd=REPO, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", check=False,
-    ) if not check else subprocess.run(
-        ["git", *args], cwd=REPO, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", check=True,
+        encoding="utf-8", errors="replace",
     )
+    if check and proc.returncode != 0:
+        detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        raise RuntimeError(
+            f"git {' '.join(args)} 失败（退出码 {proc.returncode}）：\n{detail[:800]}"
+        )
+    return proc
 
 
 def run_py(script: str, timeout: int = 900) -> tuple[int, str]:
