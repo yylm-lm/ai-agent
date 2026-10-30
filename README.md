@@ -95,12 +95,29 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 | `list_files` | 列目录 |
 | `search_files` | 按内容搜（正则） |
 | `glob_files` | 按文件名找（`*.py` / `**/*.py`） |
+| `search_code` | **语义**找代码（自然语言，需先建索引） |
 | `write_file` | 创建或覆盖 |
 | `patch_file` | 精确替换（需先读，`old` 必须唯一） |
 | `run_command` | 执行 shell 命令 |
 | `git_status` / `git_diff` / `git_commit` / `git_restore` | git 操作 |
 
 **没有删除工具**，也**没有 push** —— 这两个都必须由人来做。
+
+### 三个「找东西」的工具
+
+| 你知道什么 | 用哪个 |
+|---|---|
+| 具体字符串 / 正则 | `search_files` |
+| 文件名模式 | `glob_files` |
+| 只有模糊描述（"哪里处理重试"） | `search_code` |
+
+`search_code` 要先建索引（约 20 秒，不在启动时做）：
+
+```powershell
+.\venv\Scripts\python.exe tools\build_code_index.py
+```
+
+不建索引也能用，只是 `search_code` 会提示你还没建。
 
 ## 写操作确认
 
@@ -130,7 +147,7 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 .\venv\Scripts\python.exe evals\run_evals.py
 ```
 
-114 个套件，不联网，几秒跑完（首次加载模型较慢）。
+184 个套件，不联网，几十秒跑完（首次加载模型较慢）。
 返回非 0 说明有退化。
 
 ## 已知限制
@@ -142,10 +159,13 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 | **无删除工具** | 改错了用 `git_restore` 回退 |
 | **单文件为主** | 上下文预算 838K tokens，但大范围重构仍容易漏 |
 | 沙箱非隔离 | 路径限制 + 命令黑名单只能降低误伤，不是防恶意 |
+| **代码索引只支持 Python** | 用 `ast` 解析；其他语言需引入 tree-sitter |
+| **代码索引要手动建** | 约 20 秒，不在启动时做；不建则 `search_code` 不可用 |
+| 语义检索有误召回 | 实测 6 条无关查询漏 1 条（小模型的距离区间与正例重叠） |
 
 ## 文档
 
-- `ARCHITECTURE.md` —— 完整设计说明（18 节，含所有实测数据）
+- `ARCHITECTURE.md` —— 完整设计说明（21 节，含所有实测数据）
 - `AGENTS.md` —— 给 AI 助手看的项目说明（自动加载）
 - `agent.md` —— 给人看的开发规范
 - `evals/README.md` —— 评估集怎么加样本

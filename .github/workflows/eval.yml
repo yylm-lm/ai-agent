@@ -77,6 +77,13 @@ jobs:
         shell: bash
         run: python evals/run_evals.py
 
+      # 文档一致性：章节号连续、套件编号一致、工具表与实现一致。
+      # 放 CI 而不放进常驻套件：它内部要跑一次全量评估（约 40 秒），
+      # 塞进去会让日常评估时间翻倍。
+      - name: Docs consistency
+        shell: bash
+        run: python evals/eval_docs.py
+
       # 退化验证：证明评估集**真的能抓住**问题。
       #
       # 为什么放 CI 而不是常驻套件：它要在副本里跑 5 次全量评估

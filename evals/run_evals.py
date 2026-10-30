@@ -466,7 +466,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[12/18] 压缩质量")
+    print("\n[5/18] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -648,7 +648,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[5/18] 父子块检索")
+    print("\n[6/18] 父子块检索")
 
     import tempfile
 
@@ -867,7 +867,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[6/18] 分块与高亮")
+    print("\n[7/18] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,
@@ -968,7 +968,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[7/18] 注入防护")
+    print("\n[8/18] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 
@@ -1041,7 +1041,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[8/18] 压缩后仍可检索")
+    print("\n[9/18] 压缩后仍可检索")
 
     import tempfile
 
@@ -1103,7 +1103,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[9/18] 滚动状态")
+    print("\n[10/18] 滚动状态")
 
     import tempfile
 
@@ -1248,7 +1248,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[11/18] cursor 推进时机")
+    print("\n[12/18] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -1321,7 +1321,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[10/18] 热窗口 token 预算")
+    print("\n[11/18] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately
@@ -1889,7 +1889,7 @@ def eval_code_retrieval(r: Results) -> None:
     （回退既有 git_restore 也有 cmd_rollback），
     用函数名判定等于测「我有没有猜中某一个实现」。
     """
-    print("\n[19/20] 代码检索")
+    print("\n[17/18] 代码检索")
 
     import tempfile
 
