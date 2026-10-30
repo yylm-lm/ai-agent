@@ -1664,20 +1664,28 @@ def eval_coding_tools(r: Results) -> None:
 
     tools = agent_mvp.create_coding_tools()
     names = {t.name for t in tools}
-    # 11 个工具，分三组：
+    # 12 个工具，分四组：
     #   文件 7：读 / 列 / 内容搜 / 文件名搜(glob) / 写 / 精确替换 / 终端
     #   git  4：status / diff / commit / restore
+    #   语义 1：search_code（代码库语义检索，见 ARCHITECTURE.md 20）
     expect = {
         "read_file", "list_files", "search_files", "glob_files",
         "write_file", "patch_file", "run_command",
         "git_status", "git_diff", "git_commit", "git_restore",
+        "search_code",
     }
     ok_reg = names == expect
     if not ok_reg:
         missing = expect - names
         extra = names - expect
         r.fail(f"coding 工具集不符：缺 {sorted(missing)}，多 {sorted(extra)}")
-    r.suite("coding 工具注册 11 个", ok_reg, f"{len(names)} 个")
+    r.suite("coding 工具注册 12 个", ok_reg, f"{len(names)} 个")
+
+    # search_code 是**读操作**，不该拦
+    ok_sc_read = "search_code" not in agent_mvp.CONFIRM_TOOLS
+    if not ok_sc_read:
+        r.fail("search_code 被纳入确认列表 —— 它是只读检索，不该拦")
+    r.suite("search_code 不需确认", ok_sc_read)
 
     # --- 必须有 glob（按文件名找，区别于按内容搜）---
     ok_glob = "glob_files" in names

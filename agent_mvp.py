@@ -46,6 +46,105 @@ def data_path(name: str) -> str:
     return os.path.join(data_dir(), name)
 
 
+# ---------------------------------------------------------------------------
+# 代码索引：进程级单例
+#
+# 为什么是单例：索引里存着 500+ 个子块的向量，重建要 20 多秒。
+# 每次工具调用都重开连接会让 search_code 慢到没法用。
+#
+# 为什么用**文件**而不是内存库：索引要跨会话保留。
+# 内存库在进程退出后就没了，下次启动又要重建。
+# ---------------------------------------------------------------------------
+_CODE_INDEX_CACHE: dict[str, object] = {}
+_CODE_INDEX_LOCK = threading.RLock()
+
+
+def _get_code_index(workspace: str | None = None):
+    """拿到（必要时创建）代码索引。索引为空时返回 None。
+
+    返回 None 的情况：
+      - 索引库不存在（用户没建过）
+      - 索引库为空（建过但没索引任何文件）
+      - embedding 模型不可用
+
+    调用方（search_code 工具）会据此给模型一句明确提示，
+    而不是抛异常 —— 模型看到提示会改用 search_files。
+    """
+    from tools_fs import WORKSPACE_ROOT
+
+    ws = os.path.realpath(workspace or WORKSPACE_ROOT)
+
+    with _CODE_INDEX_LOCK:
+        cached = _CODE_INDEX_CACHE.get(ws)
+        if cached is not None:
+            return cached
+
+        db = os.path.join(data_dir(), "code_index.db")
+        if not os.path.exists(db):
+            return None
+
+        try:
+            from code_index import CodeIndex
+            from cold_store import ColdStore
+
+            # 复用同一个 embedding 模型（别初始化第二个）
+            cold = ColdStore(":memory:")
+            if not cold.semantic_available:
+                return None
+            idx = CodeIndex(db, cold_store=cold)
+            stats = idx.stats(root=ws)
+            if stats["units"] == 0:
+                idx.close()
+                cold.close()
+                return None
+            _CODE_INDEX_CACHE[ws] = idx
+            return idx
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def build_code_index(workspace: str | None = None,
+                     incremental: bool = True,
+                     include_tests: bool = False) -> dict:
+    """建立/更新代码索引，返回统计。
+
+    供 `tools/build_code_index.py` 和桌面 app 的设置页调用。
+    """
+    from code_index import CodeIndex
+    from cold_store import ColdStore
+    from tools_fs import WORKSPACE_ROOT
+
+    ws = os.path.realpath(workspace or WORKSPACE_ROOT)
+    db = os.path.join(data_dir(), "code_index.db")
+
+    cold = ColdStore(":memory:")
+    if not cold.semantic_available:
+        raise RuntimeError(
+            "embedding 模型不可用，无法建立代码索引。"
+            "检查 .models 缓存或网络。"
+        )
+
+    with _CODE_INDEX_LOCK:
+        # 先关掉旧的缓存实例，避免两个连接同时写
+        old = _CODE_INDEX_CACHE.pop(ws, None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        idx = CodeIndex(db, cold_store=cold)
+        try:
+            result = idx.index_code(ws, incremental=incremental,
+                                    include_tests=include_tests)
+            result.update(idx.stats(root=ws))
+            _CODE_INDEX_CACHE[ws] = idx
+            return result
+        except Exception:
+            idx.close()
+            raise
+
+
 def migrate_legacy_db(filename: str) -> str:
     """把旧位置（工作区根目录）的数据库迁移到数据目录。
 
@@ -1067,9 +1166,61 @@ def create_coding_tools(workspace: str | None = None):
         except (GitError, ValueError) as exc:
             raise ValueError(str(exc)) from None
 
+    # ---------- 代码语义检索 ----------
+    #
+    # 索引是**可选能力**：没有索引时这个工具返回一句明确的提示，
+    # 而不是抛异常 —— 模型看到提示就会改用 search_files。
+    @tool
+    def search_code(query: str, top_k: int = 5) -> str:
+        """语义检索代码库：用自然语言描述你想找的代码。
+
+        适用场景（你知道「要干什么」，不知道「在哪个函数」）：
+        - "哪里处理 token 过期"
+        - "怎么做向量检索"
+        - "哪个函数负责写文件"
+
+        **不适用**（用别的工具更快）：
+        - 找**具体字符串** → search_files（正则搜内容）
+        - 找**文件名** → glob_files
+        - 知道文件了想读全文 → read_file
+
+        返回 `文件:行号 函数名` + 签名 + 命中片段。
+        """
+        idx = _get_code_index(workspace or fs.workspace)
+        if idx is None:
+            return (
+                "[代码索引未启用] 现在只能用 search_files（正则搜内容）"
+                "或 glob_files（按文件名找）。\n"
+                "启用方式：在设置里打开「代码索引」，或运行 "
+                "`python tools/build_code_index.py`。"
+            )
+        try:
+            hits = idx.retrieve_code(query, top_k=max(1, min(top_k, 20)))
+        except Exception as exc:  # noqa: BLE001
+            return f"[检索失败] {type(exc).__name__}: {exc}"
+
+        if not hits:
+            return (f"[无匹配] {query!r} 没找到相关代码。\n"
+                    f"试试换一种说法，或用 search_files 搜具体字符串。")
+
+        lines = [f"[代码检索 {len(hits)} 条]"]
+        for i, h in enumerate(hits, 1):
+            lines.append(
+                f"\n{i}. {h['path']}:{h['start_line']}-{h['end_line']}  "
+                f"{h['name']}  [{h['kind']}]"
+            )
+            if h.get("signature"):
+                lines.append(f"   {h['signature'][:160]}")
+            body = (h.get("text") or "").strip()
+            if body:
+                snippet = body[:400].replace("\n", "\n   ")
+                lines.append(f"   ---\n   {snippet}")
+        return "\n".join(lines)
+
     return [read_file, list_files, search_files, glob_files,
             write_file, patch_file, run_command,
-            git_status, git_diff, git_commit, git_restore]
+            git_status, git_diff, git_commit, git_restore,
+            search_code]
 
 
 

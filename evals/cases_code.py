@@ -42,8 +42,8 @@ CODE_RETRIEVAL_CASES = [
      {"rrf_fuse", "RRF"}, "概念查询"),
     ("按语法树切分代码", "code_chunking.py",
      {"split_code", "_split_body_chunks", "CodeUnit"}, "实现细节"),
-    ("代码索引怎么建", "code_index.py",
-     {"CodeIndex", "index_code"}, "实现细节"),
+    ("代码索引怎么建", ("code_index.py", "tools/build_code_index.py"),
+     {"CodeIndex", "index_code", "build_code_index"}, "实现细节"),
     # 只知现象不知名称。
     #
     # 注意：查询必须描述**当前代码能回答的问题**，且要具体到能区分。

@@ -90,6 +90,7 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 | `list_files` | 列目录 | depth 最多 3 层 |
 | `search_files` | 按**内容**搜（正则） | 返回 `文件:行号: 内容` |
 | `glob_files` | 按**文件名**找 | `*.py` / `**/*.py` / `test_*.py` |
+| `search_code` | **语义**找代码（自然语言） | 需先建索引；不知道函数名时用它 |
 | `write_file` | 创建或覆盖 | **覆盖前必须先 read** |
 | `patch_file` | 精确替换 | **必须先 read + `old` 必须唯一** |
 | `run_command` | 执行 shell | 走 bash（用 `/` 不用 `\`） |
@@ -98,6 +99,17 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 | `git_restore` | 回退未提交改动 | 只对已跟踪文件有效 |
 
 **没有 `push`**，也**没有删除工具**。push 必须由人手动做。
+
+### 三个「找东西」的工具怎么选
+
+| 你知道什么 | 用哪个 |
+|---|---|
+| 具体字符串 / 正则 | `search_files` |
+| 文件名模式 | `glob_files` |
+| 只有模糊描述（"哪里处理重试"） | `search_code`（需先建索引） |
+
+建索引：`.\venv\Scripts\python.exe tools\build_code_index.py`
+（约 20 秒，之后 `search_code` 才可用）
 
 ## 改代码的推荐流程
 
