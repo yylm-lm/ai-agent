@@ -25,6 +25,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+# **必须在任何 mkdtemp() 之前导入。**
+# 这台机器上 tempfile.gettempdir() 返回项目目录，不接这一步的话
+# 评估产生的临时目录会全部堆在仓库根目录（实测累积过 756 MB）。
+import tmpdirs  # noqa: E402,F401  （导入即生效，见模块 docstring）
+
 from cases import (  # noqa: E402
     COMPRESSION_CASES,
     COMPRESSION_THRESHOLD_CASES,
@@ -2489,12 +2494,53 @@ def eval_agent_runtime(r: Results) -> None:
         # 没有 .env 是允许的（比如 CI），跳过而不是失败
         r.suite(".env 结构完好", True, "未配置 .env（跳过）")
 
+    # --- 仓库根目录卫生 ---
+    #
+    # 为什么必须有这条：这台机器上 tempfile.gettempdir() 返回项目目录，
+    # 于是评估里的临时目录会**堆在仓库根**。实测累积过
+    # 544 个 tmp* + 128 个 desk_eval_* 目录、756 MB，
+    # 而 git status 看不出来（都没被跟踪）。
+    #
+    # 已用 evals/tmpdirs.py 把临时目录收拢到 .sandbox/。
+    # 这条断言守住它，防止哪天有人新增 mkdtemp() 又漏了 import。
+    root = os.path.dirname(HERE)
+    junk_prefixes = ("tmp", "desk_eval_", "desk_ui_eval_",
+                     "pip-build-tracker-", "pip-ephem-wheel-cache-",
+                     "pip-install-")
+    junk = [
+        name for name in os.listdir(root)
+        if os.path.isdir(os.path.join(root, name))
+        and any(name.startswith(p) for p in junk_prefixes)
+    ]
+    if junk:
+        r.fail(
+            f"仓库根目录有 {len(junk)} 个临时目录残留：{junk[:5]}\n"
+            f"  原因：有代码调用了 mkdtemp() 但没导入 evals/tmpdirs，\n"
+            f"  而本机 gettempdir() 返回项目目录。\n"
+            f"  修法：在该模块顶部 `import tmpdirs`（导入即生效）。\n"
+            f"  清理：python evals/tmpdirs.py --clean"
+        )
+    r.suite("仓库根目录无临时残留", not junk, f"{len(junk)} 个")
+
 
 # ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 68)
     print("Agent MVP 评估集")
     print("=" * 68)
+
+    # 每次开跑前清空 .sandbox/。
+    #
+    # 为什么：临时目录被收拢到 .sandbox/ 之后，如果从不清理，
+    # 它自己也会无界增长（一次全量评估会产生 20+ 个目录）。
+    # 里面全是可丢弃的临时 db，开跑前清掉是安全的 ——
+    # 此时还没有任何套件在用它。
+    try:
+        n = tmpdirs.clean_sandbox()
+        if n:
+            print(f"{DIM}（已清理上次遗留的 {n} 个临时目录）{RESET}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"{DIM}（清理沙箱失败，继续：{exc}）{RESET}")
 
     r = Results()
     eval_recall(r)

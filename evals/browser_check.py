@@ -16,6 +16,9 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+# **必须在 mkdtemp() 之前导入**：把临时目录收拢到 .sandbox/。
+import tmpdirs  # noqa: E402,F401
+
 FAILS = []
 
 

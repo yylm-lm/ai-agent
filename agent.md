@@ -138,3 +138,16 @@
     3. 只允许删指定的沙箱目录（如 `.sandbox/`）下的东西
     实测：`_safe_rmtree` 加上这三层后，误传 `.models` 或 `evals`
     都会被拒绝，而不是真的删掉。
+31.**新增会 `mkdtemp()` 的代码，必须在模块顶部 `import tmpdirs`。**
+    第 29 条说了 `gettempdir()` 会返回项目目录，但光知道没用 ——
+    实测评估里 13 处裸 `mkdtemp()` 累积了
+    **544 个 `tmp*` + 128 个 `desk_eval_*`，756 MB**，堆在仓库根目录。
+    修法是 `evals/tmpdirs.py`：导入时把 `tempfile.tempdir`
+    指到 `.sandbox/`，一处生效覆盖所有调用点。
+    `run_evals.py` 里有断言守住「仓库根目录无临时残留」，
+    再漏就会直接变红，并提示怎么修。
+    **注意**：清理这类目录时要先清掉 git 对象的只读属性
+    （`$_.Attributes = 'Normal'`），否则 `rmtree` 会 `WinError 5`。
+32.评估产生的临时目录要**每次开跑前清空**，否则它自己也会无界增长。
+    `run_evals.main()` 开头调 `tmpdirs.clean_sandbox()` ——
+    此时还没有套件在用，清掉是安全的。
