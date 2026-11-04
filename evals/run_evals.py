@@ -2470,57 +2470,136 @@ def eval_agent_runtime(r: Results) -> None:
     if os.path.exists(env_path):
         with open(env_path, encoding="utf-8", errors="replace") as f:
             env_text = f.read()
-        # 结构完好：有 DEEPSEEK_API_KEY= 这一行
-        has_line = "DEEPSEEK_API_KEY=" in env_text
-        # 值非空：等号后面至少有一个非空白字符
-        has_value = bool(
-            re.search(r"^\s*DEEPSEEK_API_KEY=\s*\S+", env_text, re.MULTILINE)
+
+        # **必须只看真正生效的赋值行，不能扫全文。**
+        #
+        # 实测踩过的坑：`.env` 的注释里有一句
+        #   #   DEEPSEEK_API_KEY=sk-你的真实key
+        # 用 `"DEEPSEEK_API_KEY=" in env_text` 判断，这行注释也会命中 ——
+        # 于是真实 key 那行被删掉后检查照样通过，程序却拿到空 key。
+        #
+        # 正确做法：逐行解析，跳过 `#` 开头的注释行。
+        def parse_assignments(text: str) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if "=" not in stripped:
+                    continue
+                k, _, v = stripped.partition("=")
+                out[k.strip()] = v.strip()
+            return out
+
+        assignments = parse_assignments(env_text)
+        has_real_key_line = "DEEPSEEK_API_KEY" in assignments
+        key_value = assignments.get("DEEPSEEK_API_KEY", "")
+        # 重复赋值：后一行覆盖前一行（dotenv 的行为），要提示
+        raw_key_lines = sum(
+            1 for ln in env_text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+            and ln.strip().startswith("DEEPSEEK_API_KEY")
         )
-        if not has_line:
+
+        if not has_real_key_line:
             r.fail(
-                f".env 内容异常（{len(env_text.strip())} 字符，"
-                f"未见 DEEPSEEK_API_KEY=）。真实 API 会抛 KeyError。"
+                f".env 没有生效的 DEEPSEEK_API_KEY 赋值行"
+                f"（文件 {len(env_text.strip())} 字符）。"
+                f"真实 API 会抛 KeyError。\n"
+                f"  注意：注释行里写 `# DEEPSEEK_API_KEY=...` 不算。"
             )
             r.suite(".env 结构完好", False, f"{len(env_text)} 字符")
         else:
             r.suite(".env 结构完好", True, f"{len(env_text)} 字符")
 
         # 值是否填了 —— 没填只是「无法跑真实 API」，不算评估集失败，
-        # 但要显式提示，否则会像这次一样静默失效。
-        if has_line and not has_value:
+        # 但要显式提示，否则会静默失效。
+        if has_real_key_line and not key_value:
             print(f"         {DIM}提示：.env 里 DEEPSEEK_API_KEY 未填值，"
                   f"真实 API 测试会失败（离线评估不受影响）{RESET}")
+
+        # 重复赋值：不一定坏（后覆盖前），但会让人困惑
+        if raw_key_lines > 1:
+            r.fail(
+                f".env 里有 {raw_key_lines} 行 DEEPSEEK_API_KEY 赋值，"
+                f"后一行会覆盖前一行。删掉多余的。"
+            )
+        r.suite(".env 无重复赋值", raw_key_lines <= 1,
+                f"{raw_key_lines} 行")
     else:
         # 没有 .env 是允许的（比如 CI），跳过而不是失败
         r.suite(".env 结构完好", True, "未配置 .env（跳过）")
 
-    # --- 仓库根目录卫生 ---
+    # --- 仓库根目录卫生：**占位，真正判定在 main() 收尾时** ---
     #
-    # 为什么必须有这条：这台机器上 tempfile.gettempdir() 返回项目目录，
-    # 于是评估里的临时目录会**堆在仓库根**。实测累积过
-    # 544 个 tmp* + 128 个 desk_eval_* 目录、756 MB，
-    # 而 git status 看不出来（都没被跟踪）。
-    #
-    # 已用 evals/tmpdirs.py 把临时目录收拢到 .sandbox/。
-    # 这条断言守住它，防止哪天有人新增 mkdtemp() 又漏了 import。
+    # 为什么放在 main() 而不是这里：这条要回答的是
+    # 「**本次评估**有没有往仓库根扔东西」，
+    # 必须比较「开跑前 / 跑完后」两次快照。
+    # 在这个位置只能看到当前瞬间，手工探测留下的历史目录会被误判成本次退化。
+    # 具体判定见 main() 末尾的 _report_root_junk()。
+    pass
+
+
+# ---------------------------------------------------------------------------
+# 仓库根目录卫生：快照 + 判定
+# ---------------------------------------------------------------------------
+JUNK_PREFIXES = ("tmp", "desk_eval_", "desk_ui_eval_",
+                 "pip-build-tracker-", "pip-ephem-wheel-cache-",
+                 "pip-install-")
+
+
+def _scan_root_junk() -> set[str]:
+    """列出仓库根目录里的临时残留目录名。
+
+    为什么需要：这台机器上 tempfile.gettempdir() 返回项目目录，
+    于是 mkdtemp() 会把东西建在仓库根。已用 evals/tmpdirs.py
+    把评估自己的临时目录收拢到 .sandbox/，但**手工 `python -c` 探测**
+    不会 import tmpdirs，仍会留下可丢弃的目录。
+    """
+    import os
+
     root = os.path.dirname(HERE)
-    junk_prefixes = ("tmp", "desk_eval_", "desk_ui_eval_",
-                     "pip-build-tracker-", "pip-ephem-wheel-cache-",
-                     "pip-install-")
-    junk = [
-        name for name in os.listdir(root)
-        if os.path.isdir(os.path.join(root, name))
-        and any(name.startswith(p) for p in junk_prefixes)
-    ]
-    if junk:
+    out: set[str] = set()
+    try:
+        for name in os.listdir(root):
+            if any(name.startswith(p) for p in JUNK_PREFIXES):
+                path = os.path.join(root, name)
+                if os.path.isdir(path):
+                    out.add(name)
+    except OSError:
+        pass
+    return out
+
+
+def _report_root_junk(r: Results, before: set[str]) -> None:
+    """判断本次评估有没有往仓库根新增垃圾。
+
+    **只看「本次新增」**，不把开工前就存在的算进来。
+    理由：手工探测留下的目录不构成退化；把它们算失败会让这条断言
+    天天误报，最终被人关掉 —— 那样的断言等于没有。
+    """
+    after = _scan_root_junk()
+    added = after - before
+    preexisting = before
+
+    if added:
         r.fail(
-            f"仓库根目录有 {len(junk)} 个临时目录残留：{junk[:5]}\n"
-            f"  原因：有代码调用了 mkdtemp() 但没导入 evals/tmpdirs，\n"
+            f"本次评估往仓库根新增了 {len(added)} 个临时目录："
+            f"{sorted(added)[:5]}\n"
+            f"  原因：有代码调用了 mkdtemp() 但没 import evals/tmpdirs，\n"
             f"  而本机 gettempdir() 返回项目目录。\n"
-            f"  修法：在该模块顶部 `import tmpdirs`（导入即生效）。\n"
-            f"  清理：python evals/tmpdirs.py --clean"
+            f"  修法：在该模块顶部加 `import tmpdirs`（导入即生效）。"
         )
-    r.suite("仓库根目录无临时残留", not junk, f"{len(junk)} 个")
+    if preexisting:
+        print(
+            f"         {DIM}另有 {len(preexisting)} 个历史残留"
+            f"（非本次产生）：{sorted(preexisting)[:3]}。"
+            f"清理：python evals/tmpdirs.py --clean{RESET}"
+        )
+
+    r.suite("仓库根无新增临时残留", not added,
+            f"新增 {len(added)} 个" if added
+            else f"本次未新增（历史 {len(preexisting)} 个）")
 
 
 # ---------------------------------------------------------------------------
@@ -2541,6 +2620,9 @@ def main() -> int:
             print(f"{DIM}（已清理上次遗留的 {n} 个临时目录）{RESET}")
     except Exception as exc:  # noqa: BLE001
         print(f"{DIM}（清理沙箱失败，继续：{exc}）{RESET}")
+
+    # 开跑前的仓库根快照（用于判断本次评估有没有新增垃圾）
+    junk_before = _scan_root_junk()
 
     r = Results()
     eval_recall(r)
@@ -2587,6 +2669,13 @@ def main() -> int:
         traceback.print_exc()
         r.fail(f"桌面 app 套件崩溃：{type(exc).__name__}: {exc}")
         r.suite("桌面 app 套件可运行", False)
+
+    # 收尾：判断本次评估有没有往仓库根扔临时目录
+    print()
+    print("=" * 68)
+    print("仓库根目录卫生")
+    print("=" * 68)
+    _report_root_junk(r, junk_before)
 
     print()
     print("=" * 68)
