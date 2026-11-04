@@ -26,7 +26,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-import app_settings
+# bootstrap 必须在本地 import 之前：它把 `src/` 挂到 path 上并注册旧模块名
+from paths import bootstrap  # noqa: E402
+
+bootstrap()
+
+import app_settings  # noqa: E402
 
 
 def _resource_dir() -> str:
@@ -40,6 +45,9 @@ def _resource_dir() -> str:
     meipass = getattr(sys, "_MEIPASS", "")
     if meipass:
         candidates.append(meipass)
+    # 源码运行：本文件在 `src/`，而 `web/` 在项目根
+    candidates.append(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
     here = os.path.dirname(os.path.abspath(__file__))
     candidates.append(here)
     # onedir: exe 在根目录，资源在 _internal

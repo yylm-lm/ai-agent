@@ -65,8 +65,10 @@ class GitTools:
     """一组最小的 git 工具。"""
 
     def __init__(self, workspace: str | None = None):
-        self.workspace = workspace or os.path.dirname(
-            os.path.abspath(__file__))
+        # **默认工作区是项目根，不是模块目录**（理由同 shell.py）。
+        from .shell import PROJECT_ROOT
+
+        self.workspace = workspace or PROJECT_ROOT
 
     # ---------- 状态 ----------
     def git_status(self) -> str:

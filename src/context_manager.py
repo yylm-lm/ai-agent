@@ -4,7 +4,21 @@ from __future__ import annotations
 
 import os
 import re
+import sys as _sys
 from typing import Any
+
+# 项目根从 paths 取（见 load_project_doc 的说明：本文件在 src/，
+# 自己数层级会数错，而且错了不会报错，只会静默找不到 AGENTS.md）
+_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from paths import PROJECT_ROOT, bootstrap as _bootstrap  # noqa: E402
+
+_bootstrap()
+
+
+def _default_doc_root() -> str:
+    """项目说明文件所在目录（项目根）。"""
+    return PROJECT_ROOT
+
 
 from langchain_core.messages import AIMessage
 from langchain_core.messages.utils import count_tokens_approximately
@@ -87,8 +101,13 @@ def load_project_doc(root: str | None = None) -> str:
 
     安全：只读固定文件名，不接受任意路径；大小超限则截断并标注，
     避免一个巨大的说明文件把 system prompt 撑爆。
+
+    **默认目录是项目根，不是模块目录**：本文件在 `src/`，
+    而 `AGENTS.md` 按约定放在项目根。用 `dirname(__file__)`
+    会去 `src/AGENTS.md` 找，永远找不到 —— 而且**不会报错**，
+    只是静默地没有项目说明，很难发现。
     """
-    base = root or os.path.dirname(os.path.abspath(__file__))
+    base = root or _default_doc_root()
     for name in PROJECT_DOC_NAMES:
         path = os.path.join(base, name)
         if not os.path.isfile(path):

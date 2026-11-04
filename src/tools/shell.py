@@ -29,6 +29,14 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
+
+# `src/tools/` 里的模块要 import `paths`，先确保 `src/` 在 path 上
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from paths import PROJECT_ROOT, bootstrap  # noqa: E402
+
+bootstrap()
+
 
 # 默认超时（秒）
 DEFAULT_TIMEOUT = 60
@@ -152,8 +160,11 @@ class ShellTools:
     """终端工具实现。"""
 
     def __init__(self, workspace: str | None = None):
-        self.workspace = workspace or os.path.dirname(
-            os.path.abspath(__file__))
+        # **默认工作区是项目根，不是模块目录。**
+        # 改造前本文件在仓库根，`dirname(__file__)` 恰好等于项目根；
+        # 现在在 `src/tools/`，同样的式子会得到 `src/tools`，
+        # 于是命令默认在工具代码目录里跑 —— 改不到项目里的任何东西。
+        self.workspace = workspace or PROJECT_ROOT
 
     def run_command(self, command: str, timeout: int = DEFAULT_TIMEOUT,
                     cwd: str = "") -> str:
@@ -169,7 +180,8 @@ class ShellTools:
 
         workdir = self.workspace
         if cwd:
-            from tools_fs import resolve_path
+            from .fs import resolve_path
+
             workdir = resolve_path(cwd)
             if not os.path.isdir(workdir):
                 raise CommandError(f"cwd 不是目录：{cwd!r}")

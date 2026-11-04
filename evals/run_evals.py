@@ -22,8 +22,11 @@ import sys
 # 允许从项目根目录或 evals/ 目录运行
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HERE = os.path.dirname(os.path.abspath(__file__))
+# **src/ 必须在 sys.path 里**：可执行模块都在那儿。
+# 顺序不重要，但不能漏 —— 漏了就是 `ModuleNotFoundError: context_manager`。
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(ROOT, "src"))
 
 # **必须在任何 mkdtemp() 之前导入。**
 # 这台机器上 tempfile.gettempdir() 返回项目目录，不接这一步的话
@@ -2364,8 +2367,12 @@ def eval_agent_runtime(r: Results) -> None:
         r.fail(f"写操作未挂起：next={st.next} pending={len(pending)}")
     r.suite("写操作真的会挂起", ok_pause, f"{len(pending)} 个待确认")
 
-    # 拒绝后不应产生文件
-    target = os.path.join(os.path.dirname(agent_mvp.__file__), "_eval_tmp.txt")
+    # 拒绝后不应产生文件。
+    # **目标文件放沙箱，不放项目根** —— 重组后
+    # `dirname(agent_mvp.__file__)` 指向 `src/`，会把测试文件落到
+    # `src/_eval_tmp.txt`，污染源码目录。
+    target = os.path.join(tmpdirs.sandbox_dir(prefix="rbe_"),
+                          "_eval_tmp.txt")
     if os.path.exists(target):
         os.remove(target)
     from langgraph.types import Command
@@ -2400,8 +2407,14 @@ def eval_agent_runtime(r: Results) -> None:
     # `No generations found in stream`，那种情况下状态已被污染，
     # 不能用来验证退回路径（实测踩过：它导致文件没被写、确认也没问）。
     ok_flow = False
-    flow_target = os.path.join(os.path.dirname(agent_mvp.__file__),
-                               "_eval_flow.txt")
+    # 目标文件放沙箱。**注意工具的工作区是项目根**，
+    # 所以写进沙箱要用「相对项目根」的路径，不能用绝对路径
+    # （`resolve_path` 会拒绝工作区之外的绝对路径）。
+    from paths import PROJECT_ROOT as _proj
+
+    flow_dir = tmpdirs.sandbox_dir(prefix="flow_")
+    flow_rel = os.path.relpath(flow_dir, _proj).replace(os.sep, "/")
+    flow_target = os.path.join(flow_dir, "_eval_flow.txt")
     if os.path.exists(flow_target):
         os.remove(flow_target)
 
@@ -2412,7 +2425,7 @@ def eval_agent_runtime(r: Results) -> None:
 
     scripted2 = iter([
         AIMessage("", tool_calls=[{"name": "write_file",
-                                   "args": {"path": "_eval_flow.txt",
+                                   "args": {"path": f"{flow_rel}/_eval_flow.txt",
                                             "content": "flow"}, "id": "f1"}]),
         AIMessage("写好了"),
     ])
@@ -2466,7 +2479,12 @@ def eval_agent_runtime(r: Results) -> None:
     #
     # 这里只检查「文件存在且不是明显的垃圾内容」，不检查 key 是否有效
     # —— 有效性需要联网，评估集必须离线可跑。
-    env_path = os.path.join(os.path.dirname(agent_mvp.__file__), ".env")
+    # `.env` 在**项目根**。不能再用 `dirname(agent_mvp.__file__)` ——
+    # 那个式子现在指向 `src/`，会找不到 `.env` 然后静默跳过检查
+    # （实测踩过：套件显示「未配置 .env（跳过）」，看起来通过，其实没检查）。
+    from paths import ENV_FILE as _ENV_FILE
+
+    env_path = _ENV_FILE
     if os.path.exists(env_path):
         with open(env_path, encoding="utf-8", errors="replace") as f:
             env_text = f.read()

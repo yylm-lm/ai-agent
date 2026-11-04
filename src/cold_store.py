@@ -38,8 +38,18 @@ import numpy as np
 #
 # 实测：embedding 约 91MB（bge-small-zh-v1.5），
 # reranker 约 1077MB（默认不装）。
-_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_CACHE_DIR = os.path.join(_PROJECT_ROOT, ".models", "fastembed_cache")
+#
+# **路径从 paths 取，不自己数层级**：本文件在 `src/`，
+# `dirname(__file__)` 只到 `src/`，不是项目根 ——
+# 用它会去找 `src/.models/`，模型永远加载不到。
+import sys as _sys
+
+_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from paths import FASTEMBED_CACHE_DIR, HF_HOME, bootstrap as _bootstrap  # noqa: E402
+
+_bootstrap()
+
+DEFAULT_CACHE_DIR = FASTEMBED_CACHE_DIR
 
 # ---------------------------------------------------------------------------
 # HuggingFace 下载的环境变量（**必须在 import huggingface_hub 之前设好**）
@@ -61,7 +71,7 @@ DEFAULT_CACHE_DIR = os.path.join(_PROJECT_ROOT, ".models", "fastembed_cache")
 # 这些必须用 setdefault：用户显式设了就尊重用户的选择。
 # ---------------------------------------------------------------------------
 _HF_ENV_DEFAULTS = {
-    "HF_HOME": os.path.join(_PROJECT_ROOT, ".hf_home"),
+    "HF_HOME": HF_HOME,
     "HF_HUB_DISABLE_XET": "1",
     "HF_HUB_DISABLE_SYMLINKS": "1",
     "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",

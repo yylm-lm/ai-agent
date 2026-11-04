@@ -10,10 +10,18 @@ from langchain.agents.middleware import (
 from langchain_core.messages import SystemMessage
 import sqlite3
 import os
+import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from dotenv import load_dotenv
+
+# **必须先 bootstrap，再 import 本地模块。**
+# 本文件在 `src/`，同目录的模块可直接 import；
+# `bootstrap()` 负责把 `src/` 挂到 sys.path，并注册旧模块名别名。
+from paths import ENV_FILE, bootstrap  # noqa: E402
+
+bootstrap()
 
 from langgraph.prebuilt import ToolRuntime
 from langgraph.types import Command
@@ -21,7 +29,7 @@ from langgraph.types import Command
 from context_manager import ContextManager, message_content, message_role
 from rolling_state import RollingStateStore, update_from_messages
 
-load_dotenv()
+load_dotenv(ENV_FILE)
 
 MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 
@@ -34,7 +42,15 @@ MEMORY_CATEGORIES = ("profile", "preference", "project", "knowledge")
 # 位置：工作区下的 `.agent_data/`（工作区由 tools_fs 决定，
 # 默认是 agent 所在目录，可用 AGENT_WORKSPACE 覆盖）。
 def data_dir() -> str:
-    """返回存放本地数据库的目录，不存在则创建。"""
+    """返回存放本地数据库的目录，不存在则创建。
+
+    **这里必须用 WORKSPACE_ROOT，不能用 paths.PROJECT_ROOT。**
+    两者语义不同：
+      PROJECT_ROOT  = 代码所在目录（agent 装在哪）
+      WORKSPACE_ROOT = 用户要操作的项目目录（桌面 app 里用户可选）
+    数据应该跟着**用户的项目**走，不是跟着代码走。
+    桌面 app 里用户切了工作区，历史也要跟着切。
+    """
     from tools_fs import WORKSPACE_ROOT
 
     path = os.path.join(WORKSPACE_ROOT, ".agent_data")
@@ -1005,8 +1021,8 @@ def create_coding_tools(workspace: str | None = None):
     **没有删除工具**（按用户要求）。注意 `run_command` 仍可执行 `rm`——
     这是刻意的：不给专门的删除原语，但不为禁用删除而削掉 shell 能力。
     """
-    from tools_fs import FileTools, PathError
-    from tools_shell import CommandError, ShellTools
+    from tools import FileTools, PathError
+    from tools import CommandError, ShellTools
 
     fs = FileTools(workspace)
     shell = ShellTools(workspace)
@@ -1112,7 +1128,7 @@ def create_coding_tools(workspace: str | None = None):
             raise ValueError(str(exc)) from None
 
     # ---------- git ----------
-    from tools_git import GitError, GitTools
+    from tools import GitError, GitTools
 
     git = GitTools(workspace)
 

@@ -97,8 +97,10 @@ def _seed_from_env() -> dict:
         try:
             from dotenv import dotenv_values
 
-            env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                    ".env")
+            # `.env` 在项目根，本文件在 `src/` —— 用 paths 取，别数层级
+            from paths import ENV_FILE
+
+            env_path = ENV_FILE
             if os.path.exists(env_path):
                 values = dotenv_values(env_path)
                 key = (values.get("DEEPSEEK_API_KEY") or "").strip()

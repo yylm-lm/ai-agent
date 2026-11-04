@@ -29,7 +29,14 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 可执行模块在 `src/`，脚本在 `scripts/` —— 两者是平级目录。
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _ROOT)
+sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+from paths import bootstrap  # noqa: E402
+
+bootstrap()
 
 
 def main() -> int:

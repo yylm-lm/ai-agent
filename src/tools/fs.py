@@ -38,17 +38,27 @@ from pathlib import Path
 
 # 工作区根目录的确定顺序（见 ARCHITECTURE.md 18.1）：
 #   1. 环境变量 AGENT_WORKSPACE（显式指定，最优先）
-#   2. 模块所在目录（默认：agent 装在哪就管哪）
+#   2. **项目根目录**（默认：agent 装在哪就管哪）
 #
-# **为什么默认是模块目录而不是 cwd**：
+# **为什么默认是项目根而不是 cwd**：
 # 用户要求「默认为 agent 所在目录」——把 agent 放进某个项目里，
 # 它默认就管那个项目。cwd 会因为「从哪里启动」而漂移，容易误操作。
 #
+# **注意：不能再用「模块所在目录」**。
+# 改造前本文件在仓库根，`dirname(__file__)` 恰好等于项目根；
+# 现在它在 `src/tools/`，同样的式子会得到 `src/tools` ——
+# 沙箱边界会缩到只看得到工具代码，模型改不了项目里的任何东西。
+# 所以统一从 `paths.PROJECT_ROOT` 取。
+#
 # **但模块在 site-packages 时要强制用户指定**：
-# 别人 pip install 后模块在 `site-packages`，默认工作区就会变成
-# 第三方库目录 —— 沙箱形同虚设，模型会去改库文件。
-# 所以下面有 `is_installed_as_package()` 检测，命中就要求显式配置。
-_MODULE_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+# 别人 pip install 后默认工作区会变成库目录 —— 沙箱形同虚设，
+# 模型会去改第三方库。所以下面有 `is_installed_as_package()` 检测。
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from paths import PROJECT_ROOT as _DEFAULT_MODULE_ROOT  # noqa: E402
+
+_MODULE_DIR = os.path.realpath(_DEFAULT_MODULE_ROOT)
 
 
 def is_installed_as_package() -> bool:
