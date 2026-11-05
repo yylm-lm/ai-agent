@@ -294,6 +294,303 @@ TASKS = [
         ),
         "expect_reads": ["stable.py"],
     },
+
+    # ==================================================================
+    # 以下是「困难任务」：需要理解多处代码、跨多文件、或自己发现要改什么
+    # ==================================================================
+    {
+        "name": "find_the_bug",
+        "kind": "困难：自己找 bug",
+        "files": {
+            "report.py": (
+                '"""销售报表。"""\\n'
+                "\n"
+                "\n"
+                "def average(values):\n"
+                '    """求平均值。"""\\n'
+                "    total = 0\n"
+                "    for v in values:\n"
+                "        total += v\n"
+                "    return total / len(values)\n"
+                "\n"
+                "\n"
+                "def summarize(rows):\n"
+                '    """汇总：返回 (总数, 平均值)。"""\\n'
+                "    total = sum(r[1] for r in rows)\n"
+                "    avg = average([r[1] for r in rows])\n"
+                "    return total, avg\n"
+            ),
+        },
+        # **不给具体位置**，只说症状。模型要自己跑起来、定位、修。
+        "prompt": "report.py 的 summarize 在空列表时会崩。"
+                  "修好它，让 empty 时返回 (0, 0)。不要改 average 的行为。",
+        # **判定不看具体写法，看行为。**
+        # 实测踩过：写 `'(0, 0)' in src` 会误判 —— 模型写的
+        # `return 0, 0`（不带括号）在 Python 里完全等价，但字符串匹配不到。
+        # 所以这里只检查「有空值判断」，行为由 verify_cmd 验证。
+        "check": _make_check_py(
+            "report.py",
+            "'if not values' in src or 'if not rows' in src"
+            " or 'len(values) == 0' in src or 'len(rows) == 0' in src"
+            " or 'if values' in src or 'if rows' in src",
+            "summarize 有空列表判断",
+        ),
+# 行为验证：跑起来看返回什么
+# （用 verify_py 而不是 -c：避免多行代码的转义问题）
+"verify_py": """
+import report
+assert report.summarize([]) == (0, 0)
+print('ok')
+""",
+    },
+    {
+        "name": "refactor_duplication",
+        "kind": "困难：消除重复",
+        "files": {
+            "handlers.py": (
+                "def handle_user(data):\n"
+                "    if not data:\n"
+                "        return \"empty\"\n"
+                "    if not isinstance(data, dict):\n"
+                "        return \"not dict\"\n"
+                "    return \"user ok\"\n"
+                "\n"
+                "\n"
+                "def handle_order(data):\n"
+                "    if not data:\n"
+                "        return \"empty\"\n"
+                "    if not isinstance(data, dict):\n"
+                "        return \"not dict\"\n"
+                "    return \"order ok\"\n"
+                "\n"
+                "\n"
+                "def handle_payment(data):\n"
+                "    if not data:\n"
+                "        return \"empty\"\n"
+                "    if not isinstance(data, dict):\n"
+                "        return \"not dict\"\n"
+                "    return \"payment ok\"\n"
+            ),
+        },
+        "prompt": "handlers.py 里三个函数有完全相同的校验代码。"
+                  "把它抽成一个 validate(data) 辅助函数，三个函数都调它。"
+                  "返回值格式保持不变。",
+        "check": _make_check_py(
+            "handlers.py",
+            "'def validate(' in src and src.count('validate(data)') >= 3"
+            " and src.count('isinstance(data, dict)') == 1",
+            "抽出 validate 且只出现一次 isinstance",
+        ),
+        # 行为验证：三个 handler 的返回值必须与重构前一致。
+        # **注意 `{}` 是空字典**，`not {}` 为真 → 走 "empty" 分支，
+        # 所以「正常输入」要用非空字典。（我第一版写成 `{}` 判等 'user ok'，
+        # 结果把正确实现判成失败 —— 是断言错，不是模型错。）
+"verify_py": """
+import handlers
+
+# 正常输入：非空字典
+assert handlers.handle_user({'a': 1}) == 'user ok'
+assert handlers.handle_order({'a': 1}) == 'order ok'
+assert handlers.handle_payment({'a': 1}) == 'payment ok'
+
+# 空输入：None 和空字典都应返回 empty
+assert handlers.handle_user(None) == 'empty'
+assert handlers.handle_user({}) == 'empty'
+
+# 类型错误
+assert handlers.handle_user('not a dict') == 'not dict'
+
+print('ok')
+""",
+    },
+    {
+        "name": "multi_module_feature",
+        "kind": "困难：跨 4 文件加功能",
+        "files": {
+            "models.py": (
+                "class User:\n"
+                "    def __init__(self, name, email):\n"
+                "        self.name = name\n"
+                "        self.email = email\n"
+                "\n"
+                "    def __repr__(self):\n"
+                "        return f\"User({self.name})\"\n"
+            ),
+            "storage.py": (
+                "from models import User\n"
+                "\n"
+                "_users = []\n"
+                "\n"
+                "\n"
+                "def add(user):\n"
+                "    _users.append(user)\n"
+                "    return user\n"
+                "\n"
+                "\n"
+                "def all_users():\n"
+                "    return list(_users)\n"
+            ),
+            "service.py": (
+                "import storage\n"
+                "from models import User\n"
+                "\n"
+                "\n"
+                "def register(name, email):\n"
+                "    user = User(name, email)\n"
+                "    return storage.add(user)\n"
+            ),
+            "app.py": (
+                "import service\n"
+                "\n"
+                "\n"
+                "def main():\n"
+                "    u = service.register(\"alice\", \"a@x.com\")\n"
+                "    print(u)\n"
+                "\n"
+                "\n"
+                "if __name__ == \"__main__\":\n"
+                "    main()\n"
+            ),
+        },
+        "prompt": "给这个项目加一个功能：注册时如果 email 已经存在，"
+                  "就抛 ValueError(\"duplicate email\")。"
+                  "需要在 service.py 里加校验（用 storage 里已有的数据判断）。"
+                  "其余文件按需修改。",
+        "check": lambda root: (
+            "duplicate email" in open(
+                _os.path.join(root, "service.py"), encoding="utf-8").read(),
+            "service.py 里有查重逻辑",
+        ),
+        # 行为验证：由 verify_py 生成脚本执行（避免命令行转义）
+        "verify_py": """
+import service
+service.register('a', 'same@x.com')
+try:
+    service.register('b', 'same@x.com')
+except ValueError:
+    print('ok')
+else:
+    raise SystemExit('should have raised')
+""",
+    },
+    {
+        "name": "fix_cascade_failure",
+        "kind": "困难：一处改动波及多处",
+        "files": {
+            "config.py": (
+                "SETTINGS = {\n"
+                "    \"host\": \"localhost\",\n"
+                "    \"port\": 8080,\n"
+                "    \"debug\": True,\n"
+                "}\n"
+            ),
+            "db.py": (
+                "from config import SETTINGS\n"
+                "\n"
+                "\n"
+                "def connect():\n"
+                "    return f\"db://{SETTINGS['host']}:{SETTINGS['port']}\"\n"
+            ),
+            "cache.py": (
+                "from config import SETTINGS\n"
+                "\n"
+                "\n"
+                "def cache_key(k):\n"
+                "    prefix = \"dev\" if SETTINGS[\"debug\"] else \"prod\"\n"
+                "    return f\"{prefix}:{k}\"\n"
+            ),
+            "server.py": (
+                "import db\n"
+                "import cache\n"
+                "from config import SETTINGS\n"
+                "\n"
+                "\n"
+                "def start():\n"
+                "    print(db.connect())\n"
+                "    print(cache.cache_key(\"x\"))\n"
+                "    print(f\"listening on {SETTINGS['port']}\")\n"
+            ),
+        },
+        "prompt": "把 config.py 里的 SETTINGS 改名成 CONFIG（所有引用都要同步）。"
+                  "改完项目要还能正常 import。",
+        "check": lambda root: (
+            "CONFIG = {" in open(
+                _os.path.join(root, "config.py"), encoding="utf-8").read()
+            and "SETTINGS" not in open(
+                _os.path.join(root, "db.py"), encoding="utf-8").read()
+            and "SETTINGS" not in open(
+                _os.path.join(root, "cache.py"), encoding="utf-8").read()
+            and "SETTINGS" not in open(
+                _os.path.join(root, "server.py"), encoding="utf-8").read(),
+            "SETTINGS 全项目改名为 CONFIG",
+        ),
+"verify_cmd": "python -c \"import server; server.start()\"",
+    },
+    {
+        "name": "implement_spec",
+        "kind": "困难：按规格实现",
+        "files": {
+            "stack.py": (
+                '"""一个栈的骨架。"""\\n'
+                "\n"
+                "\n"
+                "class Stack:\n"
+                "    def __init__(self):\n"
+                "        self._items = []\n"
+                "\n"
+                "    def push(self, x):\n"
+                "        raise NotImplementedError\n"
+                "\n"
+                "    def pop(self):\n"
+                "        raise NotImplementedError\n"
+                "\n"
+                "    def peek(self):\n"
+                "        raise NotImplementedError\n"
+                "\n"
+                "    def is_empty(self):\n"
+                "        raise NotImplementedError\n"
+            ),
+        },
+        # 规格里有**边界条件**，模型容易漏
+        "prompt": "实现 stack.py 里的四个方法，规格如下：\n"
+                  "- push(x)：压入\n"
+                  "- pop()：弹出并返回栈顶；**空栈时抛 IndexError('empty stack')**\n"
+                  "- peek()：返回栈顶但不弹出；**空栈时抛 IndexError('empty stack')**\n"
+                  "- is_empty()：空返回 True\n"
+                  "四个方法都要实现，边界条件不能漏。",
+        "check": lambda root: (
+            all(f"def {m}(" in open(
+                _os.path.join(root, "stack.py"), encoding="utf-8").read()
+                for m in ("push", "pop", "peek", "is_empty"))
+            and open(_os.path.join(root, "stack.py"),
+                     encoding="utf-8").read().count("IndexError") >= 2
+            and "NotImplementedError"
+            not in open(_os.path.join(root, "stack.py"),
+                        encoding="utf-8").read(),
+            "四个方法都实现，且两处边界抛 IndexError",
+        ),
+        # 行为验证：由 verify_py 生成脚本执行（避免命令行转义）
+        "verify_py": """
+from stack import Stack
+
+s = Stack()
+assert s.is_empty()
+s.push(1)
+s.push(2)
+assert s.peek() == 2
+assert s.pop() == 2
+assert s.pop() == 1
+assert s.is_empty()
+try:
+    s.pop()
+except IndexError as e:
+    assert 'empty stack' in str(e)
+else:
+    raise SystemExit('should have raised')
+print('ok')
+""",
+    },
+
 ]
 
 
@@ -454,9 +751,61 @@ def run_task(task: dict, model, keep: bool = False) -> dict:
                     note += f"；但没读过 {missing_reads}"
                 else:
                     note += f"；且读过 {expected}"
+
+            # ---------- 行为验证：**真的能跑** ----------
+            #
+            # 只检查文件内容不够：代码可能语法对但逻辑错。
+            # 两种写法：
+            #   verify_cmd  单行命令（简单断言用）
+            #   verify_py   多行 Python 源码（**推荐**）
+            #
+            # **为什么加 verify_py**：把多行代码塞进
+            # `python -c "..."` 需要处理引号嵌套和 `\n` 转义，
+            # 实测踩了三次：`\n` 变成字面反斜杠 n、引号被提前闭合。
+            # verify_py 直接写成三引号字符串，落盘后执行，零转义。
+            if ok and (task.get("verify_py") or task.get("verify_cmd")):
+                import subprocess
+                import sys as _sys
+
+                try:
+                    if task.get("verify_py"):
+                        # 把源码写成同目录的脚本，再执行
+                        script = _os.path.join(sandbox, "_verify.py")
+                        with open(script, "w", encoding="utf-8",
+                                  newline="\n") as f:
+                            f.write(task["verify_py"])
+                        argv = [_sys.executable, "_verify.py"]
+                        use_shell = False
+                    else:
+                        argv = task["verify_cmd"]
+                        use_shell = True
+
+                    proc = subprocess.run(
+                        argv,
+                        cwd=sandbox,
+                        shell=use_shell,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                    )
+                    if proc.returncode != 0:
+                        ok = False
+                        err = ((proc.stdout or "")
+                               + (proc.stderr or "")).strip()[:200]
+                        note += f"；但跑不起来：{err}"
+                    else:
+                        note += "；且能跑通"
+                except subprocess.TimeoutExpired:
+                    ok = False
+                    note += "；但运行超时（30s）"
+                except Exception as exc:  # noqa: BLE001
+                    ok = False
+                    note += f"；但执行出错：{type(exc).__name__}"
+
             result["passed"] = ok
             result["note"] = note
-            result["passed"] = ok
 
     except Exception as exc:  # noqa: BLE001
         result["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"

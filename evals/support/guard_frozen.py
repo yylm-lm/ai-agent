@@ -74,8 +74,8 @@ FROZEN = [
      "单次读文件上限"),
     ("MAX_WRITE_CHARS", "tools_fs", 500000,
      "单次写文件上限"),
-    ("MAX_TOOL_ROUNDS", "agent_mvp", 25,
-     "单轮工具调用上限"),
+    ("MAX_TOOL_ROUNDS", "agent_mvp", 40,
+     "单轮工具调用上限；25→40 因探索型任务会耗尽（见 agent.md 第 38 条）"),
 
     # --- 评估阈值（最容易被偷偷放宽的）---
     ("RECALL_MIN_ACCURACY", "evals.run_evals", 0.9,

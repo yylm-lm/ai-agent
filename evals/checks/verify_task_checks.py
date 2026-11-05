@@ -117,6 +117,80 @@ DONE = {
                   '    return f"timeout={TIMEOUT} retries={RETRIES}"\n',
     },
     "no_op_refusal": {"stable.py": "def keep_me():\n    return 'unchanged'\n"},
+
+    # ---------- 困难任务的「做对了」样本 ----------
+    "find_the_bug": {"report.py": (
+        "def average(values):\n"
+        "    total = 0\n"
+        "    for v in values:\n"
+        "        total += v\n"
+        "    return total / len(values)\n"
+        "\n\n"
+        "def summarize(rows):\n"
+        "    values = [r[1] for r in rows]\n"
+        "    if not values:\n"
+        "        return 0, 0\n"
+        "    return sum(values), average(values)\n")},
+    "refactor_duplication": {"handlers.py": (
+        "def validate(data):\n"
+        "    if not data:\n"
+        "        return \"empty\"\n"
+        "    if not isinstance(data, dict):\n"
+        "        return \"not dict\"\n"
+        "    return None\n"
+        "\n\n"
+        "def handle_user(data):\n"
+        "    err = validate(data)\n"
+        "    return err if err else \"user ok\"\n"
+        "\n\n"
+        "def handle_order(data):\n"
+        "    err = validate(data)\n"
+        "    return err if err else \"order ok\"\n"
+        "\n\n"
+        "def handle_payment(data):\n"
+        "    err = validate(data)\n"
+        "    return err if err else \"payment ok\"\n")},
+    "multi_module_feature": {
+        "service.py": (
+            "import storage\n"
+            "from models import User\n"
+            "\n\n"
+            "def register(name, email):\n"
+            "    for u in storage.all_users():\n"
+            "        if u.email == email:\n"
+            "            raise ValueError(\"duplicate email\")\n"
+            "    return storage.add(User(name, email))\n"),
+    },
+    "fix_cascade_failure": {
+        "config.py": "CONFIG = {\"host\": \"localhost\", \"port\": 8080}\n",
+        "db.py": ("from config import CONFIG\n\n\n"
+                  "def connect():\n"
+                  "    return f\"db://{CONFIG['host']}\"\n"),
+        "cache.py": ("from config import CONFIG\n\n\n"
+                     "def cache_key(k):\n"
+                     "    return f\"dev:{k}\"\n"),
+        "server.py": "import db\nimport cache\n\n\ndef start():\n    pass\n",
+    },
+    "implement_spec": {"stack.py": (
+        "class Stack:\n"
+        "    def __init__(self):\n"
+        "        self._items = []\n"
+        "\n"
+        "    def push(self, x):\n"
+        "        self._items.append(x)\n"
+        "\n"
+        "    def pop(self):\n"
+        "        if not self._items:\n"
+        "            raise IndexError('empty stack')\n"
+        "        return self._items.pop()\n"
+        "\n"
+        "    def peek(self):\n"
+        "        if not self._items:\n"
+        "            raise IndexError('empty stack')\n"
+        "        return self._items[-1]\n"
+        "\n"
+        "    def is_empty(self):\n"
+        "        return not self._items\n")},
 }
 
 for task in vrt.TASKS:
