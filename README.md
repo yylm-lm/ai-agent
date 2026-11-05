@@ -18,6 +18,7 @@ study/
 │   ├── context_manager.py  决定「这一轮模型看到什么」
 │   ├── cold_store.py       冷存储：对话历史的向量索引
 │   ├── code_index.py       代码库的向量索引（与对话索引隔离）
+│   ├── repo_map.py         项目骨架：符号索引 + 重要度排序
 │   ├── code_chunking.py    按 AST 切分代码
 │   ├── chunking.py         按 Markdown 结构切分对话
 │   ├── hybrid_retrieval.py BM25 + RRF + 冲突检测
@@ -27,7 +28,7 @@ study/
 │       ├── shell.py
 │       └── git.py
 │
-├── evals/                  评估（4,580 行，186 个套件）
+├── evals/                  评估（204 个套件）
 │   ├── run_evals.py        调度入口
 │   ├── suites/             18 个套件，一个文件一个
 │   ├── support/            结果收集、阈值、沙箱、假 LLM 服务
@@ -183,6 +184,7 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 | `search_files` | 按内容搜（正则） |
 | `glob_files` | 按文件名找（`*.py` / `**/*.py`） |
 | `search_code` | **语义**找代码（自然语言，需先建索引） |
+| `project_map` | 看**项目骨架**（所有文件 + 类/函数签名） |
 | `write_file` | 创建或覆盖（覆盖前必须先读） |
 | `patch_file` | 精确替换（需先读，`old` 必须唯一） |
 | `run_command` | 执行 shell 命令 |
@@ -192,13 +194,24 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 
 **没有删除工具**，也**没有 push** —— 这两个都必须由人来做。
 
-### 三个「找东西」的工具怎么选
+### 四个「找东西」的工具怎么选
+
+按「你已经知道多少」排序：
 
 | 你知道什么 | 用哪个 |
 |---|---|
-| 具体字符串 / 正则 | `search_files` |
-| 文件名模式 | `glob_files` |
+| **什么都不知道**（刚接触项目） | `project_map` |
 | 只有模糊描述（"哪里处理重试"） | `search_code` |
+| 文件名模式 | `glob_files` |
+| 具体字符串 / 正则 | `search_files` |
+
+`project_map` 直接可用，不需要索引。它给的是**骨架**：
+所有 Python 文件 + 类/函数签名 + 文档首行，默认 4000 token 预算。
+
+```
+project_map(focus="检索")     ← 关注某方面时，命中的标 ★
+project_map(token_budget=8000) ← 项目大时给多点
+```
 
 `search_code` 要先建索引（约 20 秒，不在启动时做）：
 
@@ -231,7 +244,7 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 .\venv\Scripts\python.exe evals\run_evals.py
 ```
 
-**200 个套件**，不联网，约 100 秒跑完（首次加载模型较慢）。
+**204 个套件**，不联网，约 100 秒跑完（首次加载模型较慢）。
 返回非 0 说明有退化。
 
 关键设计：**每条断言都验证过「破坏代码后它会变红」**。

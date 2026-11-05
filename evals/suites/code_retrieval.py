@@ -174,6 +174,40 @@ def eval_code_retrieval(r: Results) -> None:
             r.fail(f"{module_top1}/{n} 条查询的 top1 是 <module>，"
                    f"说明降权失效（用户要的是函数，不是 import 列表）")
         r.suite("module 不抢 top1", ok_kind, f"{module_top1}/{n}")
+
+        # ---------- ⑤ 项目骨架（project_map）----------
+        #
+        # 与代码检索互补：检索是「知道要找什么」，骨架是「先看看有什么」。
+        from repo_map import build_repo_map, estimate_tokens, repo_map_stats
+
+        stats_map = repo_map_stats(root)
+        ok_map_stats = stats_map["files"] > 5 and stats_map["symbols"] > 50
+        if not ok_map_stats:
+            r.fail(f"repo map 统计异常：{stats_map}")
+        r.suite("repo map 能解析项目", ok_map_stats,
+                f"{stats_map['files']} 文件 / {stats_map['symbols']} 符号")
+
+        skeleton = build_repo_map(root, token_budget=4000)
+        ok_map_content = ("ContextManager" in skeleton
+                          or "ColdStore" in skeleton)
+        if not ok_map_content:
+            r.fail(f"骨架里没有核心类：{skeleton[:300]}")
+        r.suite("骨架含核心类", ok_map_content)
+
+        # 预算必须真的生效
+        tiny = build_repo_map(root, token_budget=600)
+        tiny_tok = estimate_tokens(tiny)
+        ok_budget = tiny_tok <= 600 * 1.6
+        if not ok_budget:
+            r.fail(f"600 token 预算产出 {tiny_tok} token，超太多")
+        r.suite("repo map 预算生效", ok_budget, f"{tiny_tok}/600")
+
+        # 关注点标记
+        focused = build_repo_map(root, focus="检索")
+        ok_focus = "★" in focused
+        if not ok_focus:
+            r.fail("focus 参数没生效（没有 ★ 标记）")
+        r.suite("repo map 支持关注点", ok_focus)
     finally:
         ci.close()
         cold.close()

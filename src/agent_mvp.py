@@ -1247,10 +1247,41 @@ def create_coding_tools(workspace: str | None = None):
                 lines.append(f"   ---\n   {snippet}")
         return "\n".join(lines)
 
+    # ---------- 项目骨架 ----------
+    @tool
+    def project_map(focus: str = "", token_budget: int = 4000) -> str:
+        """查看项目骨架：所有 Python 文件 + 类/函数签名 + 文档首行。
+
+        **什么时候用它**：刚接触一个项目、或想知道「这个功能大概在哪一层」。
+        它一次给出整体结构，比 list_files 递归 + 逐个 read_file 快得多。
+
+        **什么时候不用**：
+        - 知道具体文件名 → 直接 read_file
+        - 知道具体字符串 → search_files
+        - 能描述功能但不知位置 → search_code（更精准）
+
+        参数：
+        - focus：可关注点，如 "检索"、"缓存"。命中的符号会标 ★
+        - token_budget：预算上限，默认 4000。预算紧时只列文件名。
+
+        返回的是**骨架**（只有签名和文档首行），不是实现。
+        """
+        from repo_map import build_repo_map
+
+        ws = workspace or fs.workspace
+        try:
+            return build_repo_map(
+                ws,
+                token_budget=max(500, min(int(token_budget), 20000)),
+                focus=focus,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"[生成失败] {type(exc).__name__}: {exc}"
+
     return [read_file, list_files, search_files, glob_files,
             write_file, patch_file, run_command,
             git_status, git_diff, git_commit, git_restore,
-            search_code]
+            search_code, project_map]
 
 
 

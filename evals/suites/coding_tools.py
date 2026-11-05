@@ -228,22 +228,23 @@ def eval_coding_tools(r: Results) -> None:
 
     tools = agent_mvp.create_coding_tools()
     names = {t.name for t in tools}
-    # 12 个工具，分四组：
+    # 13 个工具，分五组：
     #   文件 7：读 / 列 / 内容搜 / 文件名搜(glob) / 写 / 精确替换 / 终端
     #   git  4：status / diff / commit / restore
     #   语义 1：search_code（代码库语义检索，见 ARCHITECTURE.md 20）
+    #   骨架 1：project_map（项目结构概览，见 ARCHITECTURE.md 21）
     expect = {
         "read_file", "list_files", "search_files", "glob_files",
         "write_file", "patch_file", "run_command",
         "git_status", "git_diff", "git_commit", "git_restore",
-        "search_code",
+        "search_code", "project_map",
     }
     ok_reg = names == expect
     if not ok_reg:
         missing = expect - names
         extra = names - expect
         r.fail(f"coding 工具集不符：缺 {sorted(missing)}，多 {sorted(extra)}")
-    r.suite("coding 工具注册 12 个", ok_reg, f"{len(names)} 个")
+    r.suite("coding 工具注册 13 个", ok_reg, f"{len(names)} 个")
 
     # search_code 是**读操作**，不该拦
     ok_sc_read = "search_code" not in agent_mvp.CONFIRM_TOOLS

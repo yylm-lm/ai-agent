@@ -91,6 +91,7 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 | `search_files` | 按**内容**搜（正则） | 返回 `文件:行号: 内容` |
 | `glob_files` | 按**文件名**找 | `*.py` / `**/*.py` / `test_*.py` |
 | `search_code` | **语义**找代码（自然语言） | 需先建索引；不知道函数名时用它 |
+| `project_map` | 看**项目骨架** | 什么都不知道时先用它；不要索引 |
 | `write_file` | 创建或覆盖 | **覆盖前必须先 read** |
 | `patch_file` | 精确替换 | **必须先 read + `old` 必须唯一** |
 | `run_command` | 执行 shell | 走 bash（用 `/` 不用 `\`） |
@@ -100,16 +101,25 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 
 **没有 `push`**，也**没有删除工具**。push 必须由人手动做。
 
-### 三个「找东西」的工具怎么选
+### 四个「找东西」的工具怎么选
+
+按「你已经知道多少」排序：
 
 | 你知道什么 | 用哪个 |
 |---|---|
-| 具体字符串 / 正则 | `search_files` |
-| 文件名模式 | `glob_files` |
+| **什么都不知道**（刚接触项目） | `project_map`（不需索引） |
 | 只有模糊描述（"哪里处理重试"） | `search_code`（需先建索引） |
+| 文件名模式 | `glob_files` |
+| 具体字符串 / 正则 | `search_files` |
 
-建索引：`.\venv\Scripts\python.exe tools\build_code_index.py`
-（约 20 秒，之后 `search_code` 才可用）
+`project_map` 给的是骨架（文件 + 类/函数签名 + 文档首行），
+默认 4000 token。传 `focus="检索"` 会标记相关符号。
+
+`search_code` 要先建索引（约 20 秒）：
+
+```powershell
+.\venv\Scripts\python.exe scripts\build_code_index.py
+```
 
 ## 改代码的推荐流程
 
