@@ -191,6 +191,51 @@ DONE = {
         "\n"
         "    def is_empty(self):\n"
         "        return not self._items\n")},
+
+    # ---------- 大规模任务的「做对了」样本 ----------
+    # 只需要验证 check 能区分；不复制全部初始文件，
+    # 因为 check 只看被改动的那几个文件的关键字。
+    "big_refactor_layers": {
+        "app/store/user_store.py": (
+            "def save(u):\n"
+            "    print(f'[save] user:{u.uid}')\n"
+            "    _db[u.uid] = u\n"
+            "    return u\n"),
+        "app/store/order_store.py": (
+            "def save(o):\n"
+            "    print(f'[save] order:{o.oid}')\n"
+            "    _db[o.oid] = o\n"
+            "    return o\n"),
+        "app/store/item_store.py": (
+            "def save(i):\n"
+            "    print(f'[save] item:{i.sku}')\n"
+            "    _db[i.sku] = i\n"
+            "    return i\n"),
+        "app/api.py": "def handle_user():\n    pass\n",
+    },
+    "big_cross_cutting": {
+        "registry.py": (
+            "REGISTRY = {}\n"
+            "\n\n"
+            "def dispatch(name, x):\n"
+            "    fn = REGISTRY.get(name)\n"
+            "    if not fn:\n"
+            "        raise KeyError(name)\n"
+            "    if not isinstance(x, int):\n"
+            "        raise TypeError(f'{name} expects int')\n"
+            "    return fn(x)\n"),
+    },
+    "big_trace_bug": {
+        "core/parse.py": (
+            "def parse_amount(s):\n"
+            "    return int(s.replace(',', ''))\n"),
+        "test_invoice.py": (
+            "def test_simple():\n"
+            "    pass\n"
+            "\n\n"
+            "def test_with_comma():\n"
+            "    pass\n"),
+    },
 }
 
 for task in vrt.TASKS:

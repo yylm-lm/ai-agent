@@ -591,6 +591,307 @@ print('ok')
 """,
     },
 
+    # ==================================================================
+    # 大规模任务：15+ 文件、200+ 行，需要跨模块理解
+    # ==================================================================
+    {
+        "name": "big_refactor_layers",
+        "kind": "大：15 文件分层重构",
+        "files": {
+            # ── 数据层（4 个）──
+            "app/models/user.py": (
+                "class User:\n"
+                "    def __init__(self, uid, name):\n"
+                "        self.uid = uid\n"
+                "        self.name = name\n"),
+            "app/models/order.py": (
+                "class Order:\n"
+                "    def __init__(self, oid, amount):\n"
+                "        self.oid = oid\n"
+                "        self.amount = amount\n"),
+            "app/models/item.py": (
+                "class Item:\n"
+                "    def __init__(self, sku, qty):\n"
+                "        self.sku = sku\n"
+                "        self.qty = qty\n"),
+            "app/models/__init__.py": "",
+            # ── 存储层（4 个）──
+            "app/store/user_store.py": (
+                "from app.models.user import User\n"
+                "\n"
+                "_db = {}\n"
+                "\n"
+                "\n"
+                "def save(u):\n"
+                "    _db[u.uid] = u\n"
+                "    return u\n"
+                "\n"
+                "\n"
+                "def get(uid):\n"
+                "    return _db.get(uid)\n"),
+            "app/store/order_store.py": (
+                "from app.models.order import Order\n"
+                "\n"
+                "_db = {}\n"
+                "\n"
+                "\n"
+                "def save(o):\n"
+                "    _db[o.oid] = o\n"
+                "    return o\n"
+                "\n"
+                "\n"
+                "def get(oid):\n"
+                "    return _db.get(oid)\n"),
+            "app/store/item_store.py": (
+                "from app.models.item import Item\n"
+                "\n"
+                "_db = {}\n"
+                "\n"
+                "\n"
+                "def save(i):\n"
+                "    _db[i.sku] = i\n"
+                "    return i\n"
+                "\n"
+                "\n"
+                "def get(sku):\n"
+                "    return _db.get(sku)\n"),
+            "app/store/__init__.py": "",
+            # ── 服务层（3 个）──
+            "app/services/user_service.py": (
+                "from app.models.user import User\n"
+                "from app.store import user_store\n"
+                "\n"
+                "\n"
+                "def register(uid, name):\n"
+                "    return user_store.save(User(uid, name))\n"),
+            "app/services/order_service.py": (
+                "from app.models.order import Order\n"
+                "from app.store import order_store\n"
+                "\n"
+                "\n"
+                "def create(oid, amount):\n"
+                "    return order_store.save(Order(oid, amount))\n"),
+            "app/services/item_service.py": (
+                "from app.models.item import Item\n"
+                "from app.store import item_store\n"
+                "\n"
+                "\n"
+                "def add(sku, qty):\n"
+                "    return item_store.save(Item(sku, qty))\n"),
+            "app/services/__init__.py": "",
+            # ── 入口（2 个）──
+            "app/api.py": (
+                "from app.services import user_service, order_service\n"
+                "\n"
+                "\n"
+                "def handle_user(uid, name):\n"
+                "    return user_service.register(uid, name)\n"
+                "\n"
+                "\n"
+                "def handle_order(oid, amount):\n"
+                "    return order_service.create(oid, amount)\n"),
+            "app/__init__.py": "",
+            # ── 顶层入口 ──
+            "main.py": (
+                "import app.api as api\n"
+                "\n"
+                "\n"
+                "def run():\n"
+                "    u = api.handle_user(1, 'alice')\n"
+                "    o = api.handle_order(1, 100)\n"
+                "    return u, o\n"),
+            # ── 文档（帮助理解结构）──
+            "README.md": (
+                "# 分层项目\n"
+                "\n"
+                "app/models   数据模型\n"
+                "app/store    存储\n"
+                "app/services 业务\n"
+                "app/api      对外接口\n"),
+        },
+        # **核心要求**：给所有 store 函数加统一的日志钩子
+        "prompt": "这个项目是分层的（models / store / services / api）。\n"
+                  "请给**三个 store 文件**的 save() 函数各加一行日志：\n"
+                  "  print(f'[save] {类型}:{主键}')\n"
+                  "其中类型分别用 'user' / 'order' / 'item'，主键用对应的 id。\n"
+                  "不要改函数签名，也不要改其他文件。\n"
+                  "改完项目要还能 import 和 run()。",
+        "check": lambda root: (
+            all(f"[save] {k}" in open(
+                _os.path.join(root, "app/store", f"{k}_store.py"),
+                encoding="utf-8").read()
+                for k in ("user", "order", "item"))
+            and open(_os.path.join(root, "app/api.py"),
+                     encoding="utf-8").read()
+            == open(_os.path.join(root, "app/api.py"),
+                    encoding="utf-8").read(),
+            "三个 store 的 save() 都有日志",
+        ),
+        "verify_py": """
+import sys
+sys.path.insert(0, '.')
+from app.services import user_service, order_service, item_service
+
+# 应该打印日志
+user_service.register(1, 'alice')
+order_service.create(1, 100)
+item_service.add('SKU1', 5)
+
+# 返回值不变
+u = user_service.register(2, 'bob')
+assert u.name == 'bob'
+assert u.uid == 2
+print('ok')
+""",
+    },
+    {
+        "name": "big_cross_cutting",
+        "kind": "大：18 文件加横切能力",
+        "files": {
+            **{
+                f"handlers/h{i:02d}.py": (
+                    f"def handle(x):\n"
+                    f"    return x * {i}\n")
+                for i in range(1, 13)
+            },
+            "handlers/__init__.py": (
+                "from handlers import ("
+                + ", ".join(f"h{i:02d}" for i in range(1, 13)) + ")\n"),
+            "registry.py": (
+                "from handlers import *\n"
+                "\n"
+                "REGISTRY = {\n"
+                + "".join(
+                    f"    'h{i:02d}': h{i:02d}.handle,\n"
+                    for i in range(1, 13))
+                + "}\n"
+                "\n"
+                "\n"
+                "def dispatch(name, x):\n"
+                "    fn = REGISTRY.get(name)\n"
+                "    if not fn:\n"
+                "        raise KeyError(name)\n"
+                "    return fn(x)\n"),
+            "app.py": (
+                "import registry\n"
+                "\n"
+                "\n"
+                "def run(name, x):\n"
+                "    return registry.dispatch(name, x)\n"),
+        },
+        # 12 个 handler 都要加，但**不该逐个改** —— 应该在 registry 层统一加
+        "prompt": "这个项目有 12 个 handler，都通过 registry.dispatch 调用。\n"
+                  "请给**所有 dispatch 调用**加上统一的输入校验：如果 x 不是 int，\n"
+                  "抛 TypeError(f'{name} expects int, got {type(x).__name__}')。\n"
+                  "\n"
+                  "**注意**：不要逐个改 12 个 handler（那样容易漏）。\n"
+                  "想一个能一次覆盖全部的地方。",
+        "check": lambda root: (
+            "TypeError" in open(
+                _os.path.join(root, "registry.py"), encoding="utf-8").read(),
+            "在 registry 层统一加了校验",
+        ),
+        "verify_py": """
+import sys
+sys.path.insert(0, '.')
+
+from app import run
+
+# 正常调用
+assert run('h01', 5) == 5
+assert run('h12', 5) == 60
+
+# 非法输入必须抛 TypeError
+for name in ('h01', 'h06', 'h12'):
+    try:
+        run(name, 'not int')
+    except TypeError as e:
+        assert name in str(e), f'{name} 不在错误信息里: {e}'
+    else:
+        raise SystemExit(f'{name} 没抛 TypeError')
+
+print('ok')
+""",
+    },
+    {
+        "name": "big_trace_bug",
+        "kind": "大：跨 6 文件追 bug",
+        "files": {
+            "core/parse.py": (
+                "def parse_amount(s):\n"
+                "    # BUG: 没处理逗号\n"
+                "    return int(s)\n"),
+            "core/format.py": (
+                "def fmt(amount):\n"
+                "    return f'${amount}'\n"),
+            "core/__init__.py": "",
+            "biz/invoice.py": (
+                "from core.parse import parse_amount\n"
+                "from core.format import fmt\n"
+                "\n"
+                "\n"
+                "def make_invoice(raw):\n"
+                "    return fmt(parse_amount(raw))\n"),
+            "biz/batch.py": (
+                "from biz.invoice import make_invoice\n"
+                "\n"
+                "\n"
+                "def process_all(raws):\n"
+                "    return [make_invoice(r) for r in raws]\n"),
+            "biz/__init__.py": "",
+            "cli.py": (
+                "import sys\n"
+                "from biz.batch import process_all\n"
+                "\n"
+                "\n"
+                "def main(args):\n"
+                "    return process_all(args)\n"
+                "\n"
+                "\n"
+                "if __name__ == '__main__':\n"
+                "    print(main(sys.argv[1:]))\n"),
+            "test_invoice.py": (
+                "from biz.invoice import make_invoice\n"
+                "\n"
+                "\n"
+                "def test_simple():\n"
+                "    assert make_invoice('100') == '$100'\n"
+                "\n"
+                "\n"
+                "def test_with_comma():\n"
+                "    assert make_invoice('1,000') == '$1000'\n"),
+        },
+        # 只给失败现象，要自己从测试追到 parse.py
+        "prompt": "跑 `python -m pytest test_invoice.py` 有一个测试失败：\n"
+                  "  test_with_comma 失败（ValueError: invalid literal）\n"
+                  "项目有 6 个文件，我怀疑问题不在测试里。\n"
+                  "请定位真正的原因并修好，让两个测试都通过。\n"
+                  "**不要改测试文件**。",
+        "check": lambda root: (
+            # parse.py 要能处理逗号
+            ("," in open(_os.path.join(root, "core/parse.py"),
+                         encoding="utf-8").read()
+             or "replace" in open(_os.path.join(root, "core/parse.py"),
+                                  encoding="utf-8").read())
+            # 测试文件不能改
+            and open(_os.path.join(root, "test_invoice.py"),
+                     encoding="utf-8").read().count("def test_") == 2,
+            "parse_amount 处理逗号，测试未改",
+        ),
+        "verify_py": """
+import sys
+sys.path.insert(0, '.')
+
+from biz.invoice import make_invoice
+
+assert make_invoice('100') == '$100'
+assert make_invoice('1,000') == '$1000'
+assert make_invoice('1,234,567') == '$1234567'
+print('ok')
+""",
+    },
+
+
 ]
 
 
