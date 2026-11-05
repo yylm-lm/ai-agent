@@ -28,8 +28,17 @@ from __future__ import annotations
 import os
 import sys
 
-# 允许从项目根目录或 evals/ 目录运行
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 本文件在 `evals/support/`，比原来深两层。
+# 用它来定位项目根再挂 `src/` —— 但那正是要避免的「数层级」写法，
+# 所以这里直接跟着 paths 走：把项目根和 src 都挂上，再 bootstrap。
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+sys.path.insert(0, _ROOT)
+sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+from paths import bootstrap  # noqa: E402
+
+bootstrap()
 
 # ---------------------------------------------------------------------------
 # 冻结值（2026-10-28 标定）
@@ -144,9 +153,7 @@ def check(r) -> None:
 
 def main() -> int:
     """单独跑（不依赖 run_evals 的 Results）。"""
-    sys.path.insert(0, os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))))
-
+    # sys.path 已在模块顶部设好（_ROOT + src），这里不用再改
     bad = 0
     print("=" * 68)
     print("冻结阈值检查")

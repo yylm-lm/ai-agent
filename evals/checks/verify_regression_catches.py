@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PY = os.path.join(REPO, "venv", "Scripts", "python.exe")
 
 # 每一项： (名称, 文件, 原文, 替换成, 说明)

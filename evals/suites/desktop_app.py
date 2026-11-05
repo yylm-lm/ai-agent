@@ -35,9 +35,9 @@ sys.path.insert(0, HERE)
 
 # **必须在 mkdtemp() 之前导入**：把临时目录收拢到 .sandbox/。
 # 之前每个 DeskEnv 都在仓库根目录建一个 desk_eval_*，累积了 128 个。
-import tmpdirs  # noqa: E402,F401
+from support import tmpdirs  # noqa: E402,F401
 
-from fake_llm_server import start_fake_llm  # noqa: E402
+from support.fake_llm_server import start_fake_llm  # noqa: E402
 
 import httpx  # noqa: E402
 

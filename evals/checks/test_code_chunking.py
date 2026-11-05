@@ -8,7 +8,17 @@ from __future__ import annotations
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 项目根用来定位 .sandbox，src/ 用来 import 被测模块。
+# 本文件在 `evals/checks/`，比重组前深两层 —— 能 import 到东西
+# 靠的是下面这两行，不是靠「碰巧在对的层级」。
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+sys.path.insert(0, _ROOT)
+sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+from paths import bootstrap  # noqa: E402
+
+bootstrap()
 
 from code_chunking import (  # noqa: E402
     MAX_CHUNK_TOKENS, detect_language, estimate_tokens, split_code,
@@ -194,14 +204,14 @@ print("=" * 70)
 print("⑦ 真实文件")
 print("=" * 70)
 
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-real = split_file(os.path.join(root, "chunking.py"))
+# 被测模块在 src/ 下（本文件在 evals/checks/）
+real = split_file(os.path.join(_ROOT, "src", "chunking.py"))
 check("chunking.py 切出 > 10 个单元", len(real) > 10, str(len(real)))
 check("含 split_children", any(u.name == "split_children" for u in real))
 check("含 build_turn", any(u.name == "build_turn" for u in real))
 
 # 所有行号必须落在文件范围内
-src_lines = open(os.path.join(root, "chunking.py"),
+src_lines = open(os.path.join(_ROOT, "src", "chunking.py"),
                  encoding="utf-8").read().splitlines()
 ok_range = all(1 <= u.start_line <= u.end_line <= len(src_lines)
                for u in real)

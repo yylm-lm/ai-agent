@@ -37,7 +37,12 @@ import shutil
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# **本文件在 `evals/support/`，比原来多一层。**
+# 之前它在 `evals/` 下，两层 dirname 正好到项目根；
+# 现在要三层，否则 SANDBOX 会变成 `evals/.sandbox`，
+# 而 `_safe_rmtree` 只允许删仓库根的 `.sandbox/` —— 两者对不上就删不掉。
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
 SANDBOX = os.path.join(ROOT, ".sandbox")
 
 

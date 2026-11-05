@@ -12,8 +12,14 @@ import re
 import subprocess
 import sys
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 项目根 + src/ 都要挂：前者定位文档，后者 import 被测模块
 sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "src"))
+
+from paths import bootstrap  # noqa: E402
+
+bootstrap()
 
 fails = []
 
@@ -54,9 +60,18 @@ print("=" * 70)
 print("② 套件编号")
 print("=" * 70)
 run_src = read(os.path.join("evals", "run_evals.py"))
-# 桌面 app 套件的标签在另一个文件里，也要扫
-desk_src = read(os.path.join("evals", "eval_desktop_app.py"))
-denoms = set(re.findall(r'\[(\d+)/(\d+)\]', run_src + desk_src))
+# 套件标签散落在 evals/suites/ 下的 18 个文件里，必须全扫。
+# 只扫 run_evals.py + desktop_app.py 会漏掉 16 个（实测踩过：
+# 编号检查只看到 [18/18]，误报「没覆盖 1..N」）。
+import glob as _glob
+
+suite_files = sorted(_glob.glob(
+    os.path.join(REPO, "evals", "suites", "*.py")))
+suite_src = "".join(
+    open(p, encoding="utf-8").read() for p in suite_files
+    if os.path.basename(p) != "__init__.py")
+print(f"  扫描 {len(suite_files)} 个套件文件")
+denoms = set(re.findall(r'\[(\d+)/(\d+)\]', run_src + suite_src))
 if denoms:
     d_set = {d for _, d in denoms}
     n_set = {int(n) for n, _ in denoms}
@@ -93,9 +108,17 @@ actual = int(m.group(2)) if m else 0
 print(f"  实际: {actual} 套件")
 check("评估全过", r.returncode == 0, f"exit={r.returncode}")
 
-readme_nums = re.findall(r"(\d+)\s*个套件", readme)
+# **只校验「总数声明」**，不校验目录树里的说明性数字。
+#
+# 为什么：README 的目录树里写着「suites/ 18 个套件，一个文件一个」——
+# 那描述的是 suites/ 下的文件数，碰巧也等于总数，但不该被当作
+# 「总套件数声明」来比对；将来结构一变就会误报。
+# 真正的总数声明用粗体写（`**186 个套件**`），只认这种。
+readme_nums = re.findall(r"\*\*(\d+)\s*个套件\*\*", readme)
 for n in readme_nums:
-    check(f"README 写 {n} 与实际一致", int(n) == actual, f"实际 {actual}")
+    check(f"README 总数 {n} 与实际一致", int(n) == actual, f"实际 {actual}")
+if not readme_nums:
+    check("README 有总数声明", False, "没找到 **N 个套件**")
 
 # ---------- ④ 工具表 ----------
 print()
@@ -118,13 +141,14 @@ print("=" * 70)
 print("⑤ 文档引用的文件存在")
 print("=" * 70)
 
-# 已知的真实文件（文档里会用短名引用）
-KNOWN = {
+# 文档正文里会用**短名**提到这些文件（"`agent_mvp.py` 里的 main()"）。
+# 它们现在都在 src/ 下 —— 校验时按短名去 src/ 找，不要求文档写全路径。
+KNOWN_SIMPLE = {
     "agent_mvp.py", "context_manager.py", "cold_store.py",
     "chunking.py", "hybrid_retrieval.py", "rolling_state.py",
-    "tools_fs.py", "tools_shell.py", "tools_git.py",
     "code_chunking.py", "code_index.py", "server.py",
-    "app_settings.py", "graph.py",
+    "app_settings.py", "paths.py",
+    "fs.py", "shell.py", "git.py",
 }
 # 文档里的**示例路径**，不是真实文件。排除掉再检查。
 EXAMPLE_PATHS = {
@@ -132,13 +156,31 @@ EXAMPLE_PATHS = {
     "test_x.py", "src/main.py", "x.py", "foo.py",
 }
 
+
+def _resolve_ref(ref: str) -> str:
+    """把文档里的文件名解析成实际路径。
+
+    重组后代码都在 `src/`，但文档正文里通常只写文件名
+    （「`agent_mvp.py` 里的 `main()`」）—— 那种写法是对的，
+    不该因为省了前缀就判失败。所以短名先在 `src/` 里找，
+    找不到再看项目根。
+    """
+    if "/" in ref:
+        return os.path.join(REPO, ref)
+    for base in (os.path.join(REPO, "src"), REPO):
+        cand = os.path.join(base, ref)
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(REPO, ref)   # 都不存在，返回一个用于报错的路径
+
+
 refs = set()
 for text in (arch, readme, agents):
     refs |= set(re.findall(r"`([\w/]+\.py)`", text))
-refs = {r for r in refs if (r in KNOWN or "/" in r)} - EXAMPLE_PATHS
+refs = {r for r in refs if "/" in r or r in KNOWN_SIMPLE} - EXAMPLE_PATHS
 
 missing_files = [r for r in sorted(refs)
-                 if not os.path.exists(os.path.join(REPO, r))]
+                 if not os.path.exists(_resolve_ref(r))]
 print(f"  引用 {len(refs)} 个文件")
 check("引用的文件都存在", not missing_files, str(missing_files[:5]))
 

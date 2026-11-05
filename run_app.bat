@@ -34,7 +34,7 @@ if errorlevel 1 (
 )
 
 echo [start] Agent Desk  http://127.0.0.1:8765
-"%PY%" server.py %*
+"%PY%" src\server.py %*
 
 REM Keep the window open when the server stops, so errors stay readable.
 pause

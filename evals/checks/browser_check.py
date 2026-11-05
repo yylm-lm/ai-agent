@@ -12,12 +12,12 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 # **必须在 mkdtemp() 之前导入**：把临时目录收拢到 .sandbox/。
-import tmpdirs  # noqa: E402,F401
+from support import tmpdirs  # noqa: E402,F401
 
 FAILS = []
 

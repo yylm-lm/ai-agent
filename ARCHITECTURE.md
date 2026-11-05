@@ -39,7 +39,7 @@
 | `README.md` | 安装/配置/运行说明，含 Windows + Git Bash 要求（18.7） |
 | `code_chunking.py` | 按 AST 切分代码：函数/类为单元，语句组为子块（20.3） |
 | `code_index.py` | 代码库向量索引与语义检索，独立于对话索引（20.2） |
-| `tools/build_code_index.py` | 建/更新代码索引的命令行脚本（20.6） |
+| `scripts/build_code_index.py` | 建/更新代码索引的命令行脚本（20.6） |
 | `hybrid_retrieval.py` | 检索算法：BM25、RRF 融合、Cross-Encoder 重排、冲突检测 |
 | `graph.py` | 独立的 LangGraph 条件分支练习（与主 Agent 无关，可单独运行） |
 | `AGENTS.md` | **给 AI 助手看的**项目说明，自动加载进 system prompt（16.4） |
@@ -2106,9 +2106,9 @@ function fillSettings(s) { $settings = s; /* 表单回填 */ }
 | 层 | 入口 | 覆盖 |
 |---|---|---|
 | API | `evals/run_evals.py`（套件 17） | 设置加载/连接测试/非法工作区 400、流式多段增量、工具调用带完整参数、中断前不落盘、同意后落盘、拒绝不执行、残留中断 409、discard 恢复、取消与锁释放、会话列表与历史回放、删除、只读工作区降级、瞬断重试、并发 409 |
-| 浏览器 | `evals/browser_check.py` | 真实 Chrome 里点发送、审批卡预览、同意落盘、**409 弹审批卡**、**放弃这轮**、刷新恢复、新会话 |
+| 浏览器 | `evals/checks/browser_check.py` | 真实 Chrome 里点发送、审批卡预览、同意落盘、**409 弹审批卡**、**放弃这轮**、刷新恢复、新会话 |
 
-离线的关键是 `evals/fake_llm_server.py`：本地 OpenAI 兼容端点，
+离线的关键是 `evals/support/fake_llm_server.py`：本地 OpenAI 兼容端点，
 回复按剧本逐条吐（支持 tool_calls / 流式逐字符 / 注入连接拒绝），
 代码路径全是真的（真 uvicorn、真 SSE、真 HumanInTheLoop），
 只有 LLM 那一层是脚本。
@@ -2271,7 +2271,7 @@ top3 从 100% 降到 90%。原因是真相关的代码常常分散在不同文�
 
 ### 20.7 评估
 
-20 条「自然语言问代码位置」样本（`evals/cases_code.py`），
+20 条「自然语言问代码位置」样本（`evals/data/cases_code.py`），
 覆盖五类问法：功能描述 / 概念查询 / 位置查询 / 间接描述 / 只知现象。
 
 **判定方式：文件必须对 + 关键词必须出现。**

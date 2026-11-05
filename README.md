@@ -1,6 +1,60 @@
 # Agent MVP（Windows 版）
 
-一个从零手写的 LangChain coding agent，能读代码、改代码、跑命令、提交 git。
+一个从零手写的 LangChain coding agent：能读代码、改代码、跑命令、提交 git。
+
+![GitHub Actions](https://img.shields.io/badge/evals-186%20suites-brightgreen)
+
+---
+
+## 目录结构
+
+```
+study/
+├── src/                    可执行代码（6,627 行）
+│   ├── agent_mvp.py        主程序：模型、工具、Agent 组装、对话循环
+│   ├── server.py           桌面 app 的本地 HTTP 后端
+│   ├── app_settings.py     设置读写
+│   ├── paths.py            **所有路径常量的唯一来源**
+│   ├── context_manager.py  决定「这一轮模型看到什么」
+│   ├── cold_store.py       冷存储：对话历史的向量索引
+│   ├── code_index.py       代码库的向量索引（与对话索引隔离）
+│   ├── code_chunking.py    按 AST 切分代码
+│   ├── chunking.py         按 Markdown 结构切分对话
+│   ├── hybrid_retrieval.py BM25 + RRF + 冲突检测
+│   ├── rolling_state.py    从工具调用提取会话状态
+│   └── tools/              文件 / 终端 / git 工具
+│       ├── fs.py
+│       ├── shell.py
+│       └── git.py
+│
+├── evals/                  评估（4,580 行，186 个套件）
+│   ├── run_evals.py        调度入口
+│   ├── suites/             18 个套件，一个文件一个
+│   ├── support/            结果收集、阈值、沙箱、假 LLM 服务
+│   └── data/               测试数据（cases.py）
+│
+├── scripts/                给人和 CI 用的命令（357 行）
+│   ├── build_code_index.py 建代码索引
+│   ├── autopilot.py        无人值守时的单步校验 + 回滚
+│   └── verify_regression_catches.py
+│
+├── web/                    前端（单文件 HTML，无构建链）
+├── tasks/                  交给 AI 执行的任务卡
+├── .agent_data/            运行时数据（会话历史 / 索引 / 状态）
+├── .models/                本地模型缓存（91 MB）
+│
+├── AGENTS.md               **给 AI 助手看的项目说明**（自动加载）
+├── agent.md                给**人**看的开发规范
+├── ARCHITECTURE.md         完整设计说明（21 节，含所有实测数据）
+├── README.md               本文件
+├── run_app.bat             双击启动桌面 app
+└── requirements.txt
+```
+
+> **为什么 `src/` 和 `scripts/` 是平级目录**：`scripts/` 是给人和 CI
+> 跑一次的命令；`src/tools/` 是 agent 运行时自己调用的工具。两者不是一回事。
+
+---
 
 ## 环境要求
 
@@ -11,15 +65,17 @@
 | Shell | **Git Bash**（必需）· [下载](https://git-scm.com/download/win) |
 | 网络 | 能访问 `api.deepseek.com` |
 
-> **为什么要 Git Bash**：agent 通过 `bash -lc` 执行命令。
+> **为什么必须 Git Bash**：agent 通过 `bash -lc` 执行命令。
 > 没有 bash 时**不会**退回 PowerShell —— 模型按 bash 语法写
 > `./venv/Scripts/python.exe`，PowerShell 不认，会反复失败。
 > 所以启动时直接报错并给出安装链接。
 
+---
+
 ## 安装
 
 ```powershell
-cd D:\path\to\agent-mvp
+cd D:\path\to\study
 
 # 1. 建虚拟环境
 python -m venv venv
@@ -29,20 +85,43 @@ python -m venv venv
 ```
 
 首次运行会下载 embedding 模型（约 **91 MB**）到 `.models/`。
-如果连不上 HuggingFace，见下方「离线环境」。
+连不上 HuggingFace 时见下方「离线环境」。
+
+---
 
 ## 配置
 
-创建 `.env` 文件（**不要提交到 git**）：
+创建 `.env`（**不要提交到 git**）：
 
 ```
 DEEPSEEK_API_KEY=sk-你的真实key
 ```
 
+**只写这一行赋值**。不要在注释里写 `# DEEPSEEK_API_KEY=sk-xxx` 这样的示例 ——
+评估集里有一条检查会区分「注释里的示例」和「真正的赋值」，
+但其他工具可能不会，容易误导。
+
+---
+
 ## 运行
 
+### 桌面 app（推荐）
+
+双击 `run_app.bat`。首次运行会自动建 venv、装依赖，然后打开浏览器。
+
+或者手动启动：
+
 ```powershell
-.\venv\Scripts\python.exe agent_mvp.py
+.\venv\Scripts\python.exe src\server.py
+```
+
+然后在设置页填你自己的 LLM 接口（DeepSeek / OpenAI / Ollama 都行，
+只要是 OpenAI 兼容的 `base_url` + `api_key` + `model`）。
+
+### 命令行
+
+```powershell
+.\venv\Scripts\python.exe src\agent_mvp.py
 ```
 
 启动后会问：
@@ -52,17 +131,19 @@ DEEPSEEK_API_KEY=sk-你的真实key
 请输入 session_id：s1          ← 你自己定，用于区分不同会话
 ```
 
-然后就可以用自然语言下任务了：
+然后用自然语言下任务：
 
 ```
 请输入问题：把 auth.py 里的 token 过期时间从 1h 改成 24h，然后跑测试
 ```
 
+---
+
 ## 工作区
 
-agent **默认管理自己所在的目录**（也就是你放 `agent_mvp.py` 的那个文件夹）。
+agent **默认管理自己所在的目录**（即项目根）。
 
-要用它改别的项目，设环境变量指定：
+要用它改别的项目，设环境变量：
 
 ```powershell
 $env:AGENT_WORKSPACE = "D:\your\other\project"
@@ -72,22 +153,27 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 > 程序会**拒绝启动**并提示你设 `AGENT_WORKSPACE` ——
 > 否则它会试图去改第三方库目录。
 
-沙箱会拒绝访问：`.env`（含密钥）、`.git/`、`.models/`、`venv/`、`*.db`。
+沙箱会拒绝访问：`.env`（含密钥）、`.git/`、`.models/`、`.venv/`、
+`.agent_data/`、`*.db`。
+
+---
 
 ## 数据存在哪
 
-全部在 `.agent_data/`（工作区下）：
+全部在工作区的 `.agent_data/` 下：
 
 | 文件 | 内容 |
 |---|---|
 | `agent.db` | 会话历史（Checkpoint）+ 长期记忆 |
-| `cold.db` | 可检索的历史副本（向量索引） |
+| `cold.db` | 可检索的历史副本（对话向量索引） |
 | `rolling.db` | 会话状态（改过哪些文件、跑过哪些命令） |
+| `code_index.db` | 代码库语义索引（`search_code` 用） |
 
-> 早期版本这些文件在根目录。首次启动会**自动迁移**到 `.agent_data/`，
-> 原件保留（确认无误后可手动删除）。
+> 早期版本这些文件在根目录。首次启动会**自动迁移**。
 
-## 可用工具
+---
+
+## 可用工具（12 个）
 
 | 工具 | 作用 |
 |---|---|
@@ -96,14 +182,16 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 | `search_files` | 按内容搜（正则） |
 | `glob_files` | 按文件名找（`*.py` / `**/*.py`） |
 | `search_code` | **语义**找代码（自然语言，需先建索引） |
-| `write_file` | 创建或覆盖 |
+| `write_file` | 创建或覆盖（覆盖前必须先读） |
 | `patch_file` | 精确替换（需先读，`old` 必须唯一） |
 | `run_command` | 执行 shell 命令 |
-| `git_status` / `git_diff` / `git_commit` / `git_restore` | git 操作 |
+| `git_status` / `git_diff` | 看改动 |
+| `git_commit` | 提交（需确认） |
+| `git_restore` | 回退未提交改动 |
 
 **没有删除工具**，也**没有 push** —— 这两个都必须由人来做。
 
-### 三个「找东西」的工具
+### 三个「找东西」的工具怎么选
 
 | 你知道什么 | 用哪个 |
 |---|---|
@@ -114,10 +202,13 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 `search_code` 要先建索引（约 20 秒，不在启动时做）：
 
 ```powershell
-.\venv\Scripts\python.exe tools\build_code_index.py
+.\venv\Scripts\python.exe scripts\build_code_index.py
 ```
 
-不建索引也能用，只是 `search_code` 会提示你还没建。
+不建也能用，只是 `search_code` 会明确提示你还没建 ——
+而不是静默返回空结果（那会让模型以为功能坏了）。
+
+---
 
 ## 写操作确认
 
@@ -129,15 +220,7 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 
 改多个文件时用 `a`，省得反复按。
 
-## 离线环境
-
-如果连不上 HuggingFace，embedding 模型下载会失败。
-两种办法：
-
-1. **手动放置模型**：把 `BAAI/bge-small-zh-v1.5` 放进
-   `.models/fastembed_cache/`（从能上网的机器复制整个缓存目录）
-2. **接受降级**：向量检索不可用时会退回**纯关键词检索**，
-   启动时会打印警告，功能仍可用但语义召回弱一些
+---
 
 ## 评估集
 
@@ -147,25 +230,58 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 .\venv\Scripts\python.exe evals\run_evals.py
 ```
 
-184 个套件，不联网，几十秒跑完（首次加载模型较慢）。
+**186 个套件**，不联网，约 45 秒跑完（首次加载模型较慢）。
 返回非 0 说明有退化。
+
+关键设计：**每条断言都验证过「破坏代码后它会变红」**。
+只测通过路径的断言等于没有断言。
+
+其他检查：
+
+```powershell
+# 文档一致性（章节号、套件编号、工具表与实现是否一致）
+.\venv\Scripts\python.exe evals\eval_docs.py
+
+# 证明「故意退化能被抓住」——会在副本里跑 5 次全量评估
+.\venv\Scripts\python.exe evals\verify_regression_catches.py
+```
+
+---
+
+## 离线环境
+
+连不上 HuggingFace 时 embedding 模型下载会失败。两种办法：
+
+1. **手动放置**：把 `BAAI/bge-small-zh-v1.5` 放进
+   `.models/fastembed_cache/`（从能上网的机器复制整个缓存目录）
+2. **接受降级**：向量检索不可用时退回**纯关键词检索**，
+   启动时会打印警告，功能仍可用但语义召回弱一些
+
+---
 
 ## 已知限制
 
 | 项 | 说明 |
 |---|---|
-| **只支持 Windows** | Linux/macOS 需自行验证（代码里 bash 路径是跨平台的） |
+| **只支持 Windows** | Linux/macOS 需自行验证 |
 | **重排默认关闭** | 省掉 1077 MB 模型。实测关掉后 top1 准确率不变 |
 | **无删除工具** | 改错了用 `git_restore` 回退 |
 | **单文件为主** | 上下文预算 838K tokens，但大范围重构仍容易漏 |
 | 沙箱非隔离 | 路径限制 + 命令黑名单只能降低误伤，不是防恶意 |
 | **代码索引只支持 Python** | 用 `ast` 解析；其他语言需引入 tree-sitter |
-| **代码索引要手动建** | 约 20 秒，不在启动时做；不建则 `search_code` 不可用 |
+| **代码索引要手动建** | 约 20 秒，不在启动时做 |
 | 语义检索有误召回 | 实测 6 条无关查询漏 1 条（小模型的距离区间与正例重叠） |
+| **无真实任务验证** | 离线评估覆盖逻辑，但不等于「能真的改好一个项目」 |
+
+---
 
 ## 文档
 
-- `ARCHITECTURE.md` —— 完整设计说明（21 节，含所有实测数据）
-- `AGENTS.md` —— 给 AI 助手看的项目说明（自动加载）
-- `agent.md` —— 给人看的开发规范
-- `evals/README.md` —— 评估集怎么加样本
+| 文件 | 给谁看 | 内容 |
+|---|---|---|
+| `README.md` | 人 | 安装、运行、工具清单（本文件） |
+| `ARCHITECTURE.md` | 人 | 完整设计说明，21 节，含所有实测数据 |
+| `agent.md` | 人 | 开发规范：32 条踩坑记录 |
+| `AGENTS.md` | **AI 助手** | 项目约定，启动时自动加载进 system prompt |
+| `evals/README.md` | 人 | 评估集怎么加样本 |
+| `tasks/` | AI 助手 | 交给 AI 执行的任务卡（含无人值守规范） |
