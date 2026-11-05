@@ -151,3 +151,28 @@
 32.评估产生的临时目录要**每次开跑前清空**，否则它自己也会无界增长。
     `run_evals.main()` 开头调 `tmpdirs.clean_sandbox()` ——
     此时还没有套件在用，清掉是安全的。
+
+33.**「参数生效」和「参数存在」是两件事，必须断言前者。**
+    实测 bug：FileTools(workspace=x) 只设了 self.workspace，
+    而 ead_file 内部调的是**模块级** esolve_path()（读全局
+    WORKSPACE_ROOT）—— 于是 workspace 参数完全无效：
+    FileTools(sandbox).read_file('x.py') 仍然去项目根找，
+    报「文件不存在」。
+    **离线评估看不出来**：默认工作区恰好就是项目根，两者一致。
+    这个 bug 是**真实任务验证**发现的（agent 改不到沙箱里的文件）。
+    现在有断言守住：构造时传 workspace 必须能读到该目录下的文件，
+    改回旧写法立刻变红。
+
+34.**离线评估通过 ≠ 能干活，两者要分开验证。**
+    186 个套件全绿时，上面那个 workspace bug 一直在。
+    原因：离线套件用假模型固定输出，测的是「给定工具调用，流程对不对」；
+    而真实任务要模型自己判断读哪个文件、改哪一行、怎么验证。
+    scripts/verify_real_tasks.py 跑 10 个真实任务（真 API），
+    evals/checks/verify_task_checks.py 反证这些判定**能区分做没做** ——
+    100% 通过只有在判定可信时才有意义。
+
+35.**同一套 agent 的多个入口，配置要一致。**
+    实测：桌面 app（server.py）的 ChatOpenAI 设了
+    	imeout=120, max_retries=2，而 CLI（gent_mvp.py）一个都没设 ——
+    网络抖动时 CLI 会永久挂住，用户只能强杀。
+    改了模型配置要顺手检查另一个入口。

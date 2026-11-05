@@ -229,7 +229,20 @@ class FileTools:
     """
 
     def __init__(self, workspace: str | None = None):
-        self.workspace = workspace or WORKSPACE_ROOT
+        # **构造时必须同步全局 WORKSPACE_ROOT。**
+        #
+        # 为什么：`resolve_path()` 是模块级函数，读的是全局
+        # `WORKSPACE_ROOT`；而 `read_file` / `write_file` 等都调它。
+        # 只设 `self.workspace` 而不动全局，`workspace` 参数就完全无效 ——
+        # 实测：`FileTools(sandbox).read_file("x.py")` 仍然去项目根找，
+        # 报「文件不存在」，而文件明明在 sandbox 里。
+        #
+        # 代价：同一进程里只能有一个工作区（全局是单例）。
+        # 这在 CLI 和桌面 app 里都成立（单用户单项目）；
+        # 将来要并行处理多个项目，得把 resolve_path 改成实例方法。
+        if workspace:
+            set_workspace_root(workspace)
+        self.workspace = WORKSPACE_ROOT
         # 记录读过的文件及其内容指纹（大小 + mtime），
         # 用于检测「读之后又被改过」的情况。
         self._read_files: dict[str, tuple[int, float]] = {}

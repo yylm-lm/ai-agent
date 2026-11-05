@@ -265,8 +265,6 @@ CONFIRM_TOOLS = {
     "git_commit": True,
 }
 
-MAX_TOOL_ROUNDS = 25
-
 
 def make_thread_id(user_id: str, session_id: str) -> str:
     """把 user 与 session 拼成 thread_id，避免不同用户共用同一会话状态。"""
@@ -1247,6 +1245,15 @@ def main() -> None:
         model="deepseek-flash",
         api_key=os.environ["DEEPSEEK_API_KEY"],
         base_url="https://api.deepseek.com",
+        # **超时和重试必须设。**
+        #
+        # 不设的话，网络抖动会让一次工具调用永久挂住 ——
+        # 用户看到的是「程序卡住了」，没有任何提示，只能强杀。
+        #
+        # 这两个值和桌面 app（server.py）保持一致：
+        # 同一套 agent，两个入口的健壮性不该有差别。
+        timeout=120,
+        max_retries=2,
     )
 
     conn = sqlite3.connect(

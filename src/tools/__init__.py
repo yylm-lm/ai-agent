@@ -8,12 +8,17 @@
 `src/tools/` 放 agent **运行时调用的工具**。两者不要混。
 """
 
-from .fs import FileTools, PathError, resolve_path
+from .fs import FileTools, PathError, resolve_path, set_workspace_root
 from .git import GitError, GitTools
 from .shell import CommandError, ShellTools
 
+# **不要 re-export `WORKSPACE_ROOT`。**
+# 它是模块级变量，`from .fs import WORKSPACE_ROOT` 拿到的是 import 那一刻的
+# 快照；`set_workspace_root()` 之后它不会更新 —— 用的人会以为是当前值，
+# 实际是旧值。要读当前值就 `from tools.fs import WORKSPACE_ROOT` 在
+# **调用时**读模块属性，或者直接用 `set_workspace_root()` 的返回值。
 __all__ = [
-    "FileTools", "PathError", "resolve_path",
+    "FileTools", "PathError", "resolve_path", "set_workspace_root",
     "ShellTools", "CommandError",
     "GitTools", "GitError",
 ]

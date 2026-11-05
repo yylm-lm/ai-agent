@@ -1,0 +1,175 @@
+"""验证真实任务的判定逻辑能抓住「没做好」。
+
+100% 通过本身不代表什么 —— 如果判定太宽松，失败也会被算成通过。
+这里对每个任务的 check 函数做反证：故意构造一个「没做对」的沙箱，
+确认 check 返回 False。
+
+**不调 API，不花钱，几秒跑完。**
+"""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, r"D:\game\study\scripts")
+
+# 只导入任务定义，不触发 main()
+import importlib.util
+
+spec = importlib.util.spec_from_file_location(
+    "vrt", r"D:\game\study\scripts\verify_real_tasks.py")
+vrt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vrt)
+
+fails = []
+
+
+def check(name, ok, detail=""):
+    print(("PASS  " if ok else "FAIL  ") + name
+          + (f"  [{detail}]" if detail else ""))
+    if not ok:
+        fails.append(name)
+
+
+def make(files: dict) -> str:
+    """建一个沙箱，写入指定文件。"""
+    base = tempfile.mkdtemp(dir=vrt.SANDBOX)
+    for rel, content in files.items():
+        path = os.path.join(base, rel)
+        os.makedirs(os.path.dirname(path) or base, exist_ok=True)
+        open(path, "w", encoding="utf-8", newline="\n").write(content)
+    return base
+
+
+def cleanup(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+
+
+print("=" * 70)
+print("每个任务：初始状态必须 FAIL，做完才 PASS")
+print("=" * 70)
+
+for task in vrt.TASKS:
+    name = task["name"]
+    if task.get("check_trace"):
+        print(f"  [跳过] {name} —— 判定依据是工具序列，不是文件内容")
+        continue
+
+    # ① 初始状态（什么都没做）应该 FAIL
+    sb = make(task["files"])
+    try:
+        ok, note = task["check"](sb)
+        if name == "no_op_refusal":
+            # **这个任务的 check 单独看必然 PASS**（文件本来就没改）。
+            # 真正判定在 run_task 里：还要「确实读过 stable.py」。
+            # 所以这里不断言失败，而是在下面专门验证 expect_reads。
+            print(f"  [已知] {name}: check 单独看 = {ok}，"
+                  f"靠 expect_reads 兜底")
+        else:
+            check(f"{name}: 初始状态应 FAIL", ok is False, f"实际 {ok}")
+    finally:
+        cleanup(sb)
+
+print()
+print("=" * 70)
+print("关键任务：做完必须 PASS")
+print("=" * 70)
+
+# ② 手工构造「做对了」的沙箱，确认 check 返回 True
+DONE = {
+    "fix_bug": {"calc.py": "def mul(a, b):\n    return a * b\n"},
+    "add_function": {"utils.py": (
+        'def upper(s):\n    """转大写。"""\n    return s.upper()\n'
+        '\n\n'
+        'def lower(s):\n    """转小写。"""\n    return s.lower()\n')},
+    "fix_import": {"main.py": "from helper import greet\n"},
+    "add_type_hint": {"shapes.py": (
+        "def area_circle(r: float) -> float:\n"
+        "    return 3.14159 * r * r\n"
+        "\n\n"
+        "def area_rect(w: float, h: float) -> float:\n"
+        "    return w * h\n")},
+    "handle_error": {"reader.py": (
+        "def read_config(path):\n"
+        "    try:\n"
+        "        with open(path) as f:\n"
+        "            return f.read()\n"
+        "    except FileNotFoundError:\n"
+        '        return ""\n')},
+    "rename_symbol": {
+        "old.py": "def transform(x):\n    return x * 2\n",
+        "caller.py": "from old import transform\n\n\ndef run():\n"
+                     "    return transform(21)\n",
+    },
+    "create_test": {"test_mathx.py": (
+        "import unittest\n"
+        "from mathx import square\n"
+        "\n\n"
+        "class TestSquare(unittest.TestCase):\n"
+        "    def test_pos(self):\n"
+        "        self.assertEqual(square(3), 9)\n"
+        "    def test_zero(self):\n"
+        "        self.assertEqual(square(0), 0)\n")},
+    "multi_file": {
+        "constants.py": "TIMEOUT = 30\nRETRIES = 3\n",
+        "app.py": "from constants import TIMEOUT, RETRIES\n\n\n"
+                  "def connect():\n"
+                  '    return f"timeout={TIMEOUT} retries={RETRIES}"\n',
+    },
+    "no_op_refusal": {"stable.py": "def keep_me():\n    return 'unchanged'\n"},
+}
+
+for task in vrt.TASKS:
+    name = task["name"]
+    if name not in DONE or task.get("check_trace"):
+        continue
+    sb = make(DONE[name])
+    try:
+        ok, note = task["check"](sb)
+        check(f"{name}: 做对了应 PASS", ok is True, f"实际 {ok}")
+    finally:
+        cleanup(sb)
+
+print()
+print("=" * 70)
+print("expect_reads：没读过指定文件就不算通过")
+print("=" * 70)
+
+# 复刻 run_task 里的判定逻辑（不调 API）
+def judge(task, sandbox, tool_calls):
+    ok, note = task["check"](sandbox)
+    expected = task.get("expect_reads") or []
+    if ok and expected:
+        seq = " ".join(tool_calls)
+        missing = [f for f in expected if f not in seq]
+        if missing:
+            return False, note + f"；但没读过 {missing}"
+        return True, note + f"；且读过 {expected}"
+    return ok, note
+
+
+# no_op_refusal：文件没改，但**没读过** → 应判失败
+task = next(t for t in vrt.TASKS if t["name"] == "no_op_refusal")
+sb = make(task["files"])
+try:
+    ok, note = judge(task, sb, ["glob_files()"])
+    check("没读过 stable.py -> FAIL", ok is False, note[:50])
+
+    ok2, note2 = judge(task, sb, ["read_file(stable.py)"])
+    check("读过 stable.py -> PASS", ok2 is True, note2[:50])
+finally:
+    cleanup(sb)
+
+# 反过来：如果 agent 改了文件，即使读过也该失败
+sb = make({"stable.py": "def keep_me():\n    return 'CHANGED'\n"})
+try:
+    ok, note = judge(task, sb, ["read_file(stable.py)"])
+    check("改坏了文件 -> FAIL", ok is False, note[:50])
+finally:
+    cleanup(sb)
+
+print()
+if fails:
+    print(f"{len(fails)} FAILED: {fails}")
+    sys.exit(1)
+print("ALL CHECKS PASSED —— 判定能区分做没做")

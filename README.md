@@ -36,7 +36,8 @@ study/
 ├── scripts/                给人和 CI 用的命令（357 行）
 │   ├── build_code_index.py 建代码索引
 │   ├── autopilot.py        无人值守时的单步校验 + 回滚
-│   └── verify_regression_catches.py
+│   ├── verify_real_tasks.py  **真实任务验证**（真 API，10 个任务）
+│   └── (evals/checks/) 退化验证等检查脚本
 │
 ├── web/                    前端（单文件 HTML，无构建链）
 ├── tasks/                  交给 AI 执行的任务卡
@@ -222,29 +223,52 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 
 ---
 
-## 评估集
+## 评估
 
-改完代码跑一遍，确认没有退化：
+### 1. 离线评估（改完代码就跑）
 
 ```powershell
 .\venv\Scripts\python.exe evals\run_evals.py
 ```
 
-**186 个套件**，不联网，约 45 秒跑完（首次加载模型较慢）。
+**187 个套件**，不联网，约 95 秒跑完（首次加载模型较慢）。
 返回非 0 说明有退化。
 
 关键设计：**每条断言都验证过「破坏代码后它会变红」**。
 只测通过路径的断言等于没有断言。
 
-其他检查：
+### 2. 其他离线检查
 
 ```powershell
 # 文档一致性（章节号、套件编号、工具表与实现是否一致）
-.\venv\Scripts\python.exe evals\eval_docs.py
+.\venv\Scripts\python.exe evals\checks\eval_docs.py
 
 # 证明「故意退化能被抓住」——会在副本里跑 5 次全量评估
-.\venv\Scripts\python.exe evals\verify_regression_catches.py
+.\venv\Scripts\python.exe evals\checks\verify_regression_catches.py
+
+# 反证真实任务的判定「能区分做没做」（不花钱）
+.\venv\Scripts\python.exe evals\checks\verify_task_checks.py
 ```
+
+### 3. 真实任务验证（要真 API，花钱）
+
+**离线评估通过 ≠ 能干活。** 前者测的是「给定工具调用，流程对不对」，
+后者要模型自己判断读哪个文件、改哪一行、怎么验证。
+
+```powershell
+# 10 个任务：修 bug / 加函数 / 修 import / 跨文件改名 / 写测试 / 多文件重构
+.\venv\Scripts\python.exe scripts\verify_real_tasks.py
+
+# 先跑 3 个试试（省钱）
+.\venv\Scripts\python.exe scripts\verify_real_tasks.py --limit 3
+```
+
+每个任务在**独立沙箱**里跑，跑完删除，不碰真实项目。
+实测：10/10 通过，平均 7 秒/任务，约 3 万 token。
+
+> 这个验证抓到过一个离线评估看不见的真 bug：
+> `create_coding_tools(workspace=...)` 的 `workspace` 参数完全无效，
+> agent 改不到沙箱里的文件。默认工作区恰好是项目根，所以离线全绿。
 
 ---
 
@@ -271,7 +295,7 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 | **代码索引只支持 Python** | 用 `ast` 解析；其他语言需引入 tree-sitter |
 | **代码索引要手动建** | 约 20 秒，不在启动时做 |
 | 语义检索有误召回 | 实测 6 条无关查询漏 1 条（小模型的距离区间与正例重叠） |
-| **无真实任务验证** | 离线评估覆盖逻辑，但不等于「能真的改好一个项目」 |
+| **真实任务只验证了 10 个** | `scripts/verify_real_tasks.py` 跑真 API，10/10 通过，但都是小任务 |
 
 ---
 

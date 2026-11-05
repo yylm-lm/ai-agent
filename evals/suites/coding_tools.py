@@ -54,6 +54,43 @@ def eval_coding_tools(r: Results) -> None:
         r.fail("正常读文件失败")
     r.suite("正常读文件可用", ok_read)
 
+    # --- create_coding_tools(workspace=...) 必须真的生效 ---
+    #
+    # 实测踩过的 bug：`FileTools(workspace)` 只设了 `self.workspace`，
+    # 而 `read_file` 等内部调的是模块级 `resolve_path()`（读全局
+    # WORKSPACE_ROOT）—— 于是 `workspace` 参数完全无效：
+    # `FileTools(sandbox).read_file("x.py")` 仍然去项目根找，报「文件不存在」。
+    #
+    # 这个 bug 在离线评估里看不出来（默认工作区就是项目根，
+    # 两者恰好一致），是**真实任务验证**发现的。
+    import tempfile as _tf2
+
+    import agent_mvp as _amv
+
+    sb = _tf2.mkdtemp(dir=fs.workspace)
+    try:
+        _marker = "WORKSPACE_PROBE = 1\n"
+        with open(os.path.join(sb, "probe.py"), "w",
+                  encoding="utf-8") as f:
+            f.write(_marker)
+        _tools = {t.name: t for t in _amv.create_coding_tools(workspace=sb)}
+        try:
+            _out = _tools["read_file"].invoke({"path": "probe.py"})
+            ok_ws = "WORKSPACE_PROBE" in _out
+        except Exception as exc:  # noqa: BLE001
+            ok_ws = False
+            r.fail(f"create_coding_tools(workspace=) 未生效：{exc}")
+        r.suite("workspace 参数生效", ok_ws, "工具能读到沙箱内文件")
+    finally:
+        import shutil as _sh2
+
+        _sh2.rmtree(sb, ignore_errors=True)
+        # 恢复全局工作区，避免影响后续套件
+        from tools import set_workspace_root as _swr
+
+        _swr(fs.workspace)
+
+
     # --- 唯一性检查（照搬 Claude Code 的设计）---
     import tempfile as _tf
 
