@@ -26,7 +26,7 @@ def eval_compression_quality(r: Results) -> None:
       - 结构正确性（离线）：压缩确已发生、埋点确已离开热窗口。
     真实模型的质量由 verify 脚本单独跑（需要 API）。
     """
-    print("\n[5/18] 压缩质量")
+    print("\n[5/19] 压缩质量")
 
     from langchain_core.messages import AIMessage, HumanMessage
 

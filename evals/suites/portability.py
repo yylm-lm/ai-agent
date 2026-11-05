@@ -19,7 +19,7 @@ def eval_portability(r: Results) -> None:
     三件事：
       工作区可配置且默认正确、数据目录统一、重排默认关闭。
     """
-    print("\n[16/18] 可移植性")
+    print("\n[16/19] 可移植性")
 
     import tempfile
 

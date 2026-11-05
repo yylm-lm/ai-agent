@@ -21,7 +21,7 @@ def eval_retrieval(r: Results) -> None:
       - 返回单元 = 整轮问答（父块），完整
       - 高亮 = 命中的那句，告诉模型重点
     """
-    print("\n[6/18] 父子块检索")
+    print("\n[6/19] 父子块检索")
 
     import tempfile
 

@@ -15,7 +15,7 @@ def eval_injection(r: Results) -> None:
     实测教训：修复前这三处**原样拼进 system prompt**，
     既无边界标记也无「这是数据不是指令」的声明。
     """
-    print("\n[8/18] 注入防护")
+    print("\n[8/19] 注入防护")
 
     from context_manager import DATA_NOTICE, ContextManager
 

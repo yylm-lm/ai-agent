@@ -244,6 +244,58 @@ class RollingStateStore:
             )
             self.conn.commit()
 
+    def update(self, thread_id: str, mutate) -> RollingState:
+        """**原子**更新：读 → 改 → 写 全在同一把锁内。
+
+        为什么需要这个方法
+        ------------------
+        `load()` 和 `save()` 各自有锁，但**两者之间没有**。
+        典型的并发写法：
+
+            state = store.load(tid)      # 线程 A 读到 26 条
+            state.edits.append(...)      # 线程 B 也读到 26 条
+            store.save(state)            # B 先写（27 条），A 后写（27 条）
+                                          # → 丢了一条
+
+        实测：8 线程 × 20 次「读改写」，期望 160 条，实际只剩 **26 条**（丢 84%）。
+
+        这个方法把三步合到同一把锁内，调用方只需要传一个修改函数：
+
+            store.update(tid, lambda s: s.edits.append({...}))
+
+        Args:
+            thread_id: 会话标识。
+            mutate: 接收 RollingState，就地修改（不需要返回值）。
+
+        Returns:
+            更新后的状态副本。
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT payload FROM rolling_state WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if not row:
+                state = RollingState(thread_id=thread_id)
+            else:
+                try:
+                    state = RollingState.from_dict(json.loads(row[0]))
+                except Exception:  # noqa: BLE001
+                    state = RollingState(thread_id=thread_id)
+
+            mutate(state)
+
+            self.conn.execute(
+                "INSERT INTO rolling_state(thread_id, payload, updated_at) "
+                "VALUES (?, ?, datetime('now')) "
+                "ON CONFLICT(thread_id) DO UPDATE SET "
+                "payload = excluded.payload, updated_at = excluded.updated_at",
+                (thread_id, json.dumps(state.to_dict(),
+                                       ensure_ascii=False)),
+            )
+            self.conn.commit()
+            return state
+
     def close(self) -> None:
         with self._lock:
             self.conn.close()

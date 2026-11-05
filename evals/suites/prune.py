@@ -12,7 +12,7 @@ from data.cases import PRUNE_CASES, PRUNE_EMPTY_CASES, PRUNE_KEEP_LAST_EMPTY
 def eval_prune(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[2/18] 上下文裁剪（prune）")
+    print("\n[2/19] 上下文裁剪（prune）")
 
     cm = ContextManager()
 

@@ -21,7 +21,7 @@ def eval_agent_toolkit(r: Results) -> None:
       git    —— 改错了能回退
       批量确认 —— 改 5 个文件不用按 5 次回车
     """
-    print("\n[15/18] 工具补齐")
+    print("\n[15/19] 工具补齐")
 
     import tempfile
 

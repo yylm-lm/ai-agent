@@ -231,7 +231,7 @@ $env:AGENT_WORKSPACE = "D:\your\other\project"
 .\venv\Scripts\python.exe evals\run_evals.py
 ```
 
-**187 个套件**，不联网，约 95 秒跑完（首次加载模型较慢）。
+**200 个套件**，不联网，约 100 秒跑完（首次加载模型较慢）。
 返回非 0 说明有退化。
 
 关键设计：**每条断言都验证过「破坏代码后它会变红」**。

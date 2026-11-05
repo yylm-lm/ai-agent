@@ -17,7 +17,7 @@ def eval_hot_window(r: Results) -> None:
     为什么不能按轮次：一轮里可能塞了 2600 字符的工具输出（655 tokens），
     也可能只有一句「好的」（8 tokens）。按轮次裁剪对两者一视同仁。
     """
-    print("\n[11/18] 热窗口 token 预算")
+    print("\n[11/19] 热窗口 token 预算")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.messages.utils import count_tokens_approximately

@@ -810,9 +810,18 @@ def _build_apply_context_manager(model, cold_store=None,
 
         if rolling_state_store is not None:
             try:
-                st = rolling_state_store.load(str(tid))
-                update_from_messages(st, list(msgs))
-                rolling_state_store.save(st)
+                # **必须用原子 update，不能 load + save。**
+                #
+                # `load()` 和 `save()` 各自有锁，但两者之间没有 ——
+                # 并发时「读到的旧状态」会覆盖掉别人刚写的新状态。
+                # 实测：8 线程 × 20 次读改写，期望 160 条实际只剩 26 条（丢 84%）。
+                #
+                # 这个中间件在每轮对话后触发，桌面 app 里虽然用 TURN_LOCK
+                # 保证了单轮，但 CLI 和将来的并发场景没有这个保证。
+                rolling_state_store.update(
+                    str(tid),
+                    lambda st: update_from_messages(st, list(msgs)),
+                )
             except Exception:
                 pass
         return None

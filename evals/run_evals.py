@@ -63,6 +63,7 @@ from suites.agent_runtime import eval_agent_runtime
 from suites.agent_toolkit import eval_agent_toolkit
 from suites.chunking import eval_chunking
 from suites.code_retrieval import eval_code_retrieval
+from suites.concurrency import eval_concurrency
 from suites.coding_tools import eval_coding_tools
 from suites.compressed_recall import eval_compressed_recall
 from suites.compression import eval_compression
@@ -177,6 +178,7 @@ def main() -> int:
     eval_agent_toolkit(r)
     eval_portability(r)
     eval_code_retrieval(r)
+    eval_concurrency(r)
 
     # 冻结阈值守卫：**必须放在最后一批逻辑套件之前**，
     # 因为它检查的是「别人有没有为了让测试通过而降低标准」。

@@ -18,7 +18,7 @@ def eval_rolling_state(r: Results) -> None:
     四类事件：文件修改 / 命令执行与报错 / 核心决策 / 待办流转。
     **不调用模型** —— 只看工具名与参数。
     """
-    print("\n[10/18] 滚动状态")
+    print("\n[10/19] 滚动状态")
 
     import tempfile
 

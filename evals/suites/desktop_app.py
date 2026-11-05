@@ -221,7 +221,7 @@ def eval_desktop_app(r) -> None:
     残留中断 409 / discard / 取消 / 会话列表与回放 / 删除 /
     只读工作区降级 / 连接抖动重试 / 前端页面完整性
     """
-    print("\n[18/18] 桌面 app（离线）")
+    print("\n[18/19] 桌面 app（离线）")
 
     env = DeskEnv()
     try:
