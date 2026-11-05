@@ -249,3 +249,56 @@
     所以要直接检查：**被改的 handler 数必须为 0，且 registry.py 里有校验**。
     实测模型确实只在 registry 层改了一处 —— 这个结论靠的是
     「数被改文件的个数」，不是靠测试通过。
+45.**真实项目的验证方法：回退已修复的 bug，用项目自己的测试判定。**
+    构造的小项目再像也不等于真项目 —— 有历史包袱、命名不是我选的。
+    真项目怎么验？找历史上**已经修过**的 bug：
+      1. 把修复回退（源码回到有 bug的状态）
+      2. **必须先确认测试失败** —— 否则 bug 没复现，任务无效
+      3. 让 agent 修
+      4. **必须确认没弄坏其他测试** —— 否则可能只是让某个断言变绿
+    实测 humanize 的 issue #346 / #295，两个都修好了（129s / 354s）。
+    这比构造任务慢得多，因为要读上百行的真文件、跨 i18n 和类型标注的干扰。
+
+46.**表格里的占位符必须在代码里替换，不能指望下游自己处理。**
+    实测踩过：	est_cmd 里写着 {test_file}，但代码直接把整个命令
+    传给 shell —— pytest 收到字面量 {test_file}，报
+    "file or directory not found"，于是「修复后仍然失败」被误判成
+    agent 没修好。**占位符要么在生成处填好，要么在消费处显式替换。**
+
+47.**异常路径也要收集诊断信息。**
+    实测：agent 因 GraphRecursionError 中断时，invoke() 的返回值
+    根本不存在，于是记录到「工具 0 次」—— 完全看不出它做了什么。
+    checkpoint 里始终有最新状态，从那儿读（gent.get_state(cfg)），
+    且**异常分支也要调用**收集函数。
+48.**判定方和被测方必须共享同一个环境，否则失败原因会被误读。**
+    实测：#295 跑了两次都失败（354s / 655s），看着像 agent 不会修。
+    查工具序列才发现它花了 9 轮反复 pip install freezegun ——
+    因为 agent 的 bash 里 which python 指向**全局 Python**（没装 freezegun），
+    而我的判定测试用 **venv 的 Python**（装了 freezegun）。
+    两边环境不同 => agent 跑不了的测试判定却能跑 => 任务变成不可能。
+    修法：给全局 python 装齐依赖，且判定用**同一个解释器**。
+    **修完从 655 秒失败变成 90 秒通过。**
+    **判据**：如果「失败」伴随着大量环境探测类命令
+    （pip install / which / pip cache dir），先怀疑环境，别急着怀疑能力。
+
+49.**探测「agent 会用哪个解释器」必须走 agent 的执行路径。**
+    上一条的修法要用 which python 探路径，但我第一次写的是
+    subprocess.run(shell=True) —— Windows 上它走 cmd.exe，
+    cmd 里没有 which，返回空 + returncode 1，于是静默回退到 venv，
+    问题原样复现。必须用 ShellTools.run_command（agent 用的 bash）。
+    另外 MSYS 路径 /d/develop/Python/python 转 Windows 路径时，
+    drive = s[1].upper() + ":" 少了反斜杠，得到 D:develop\...，
+    直接 WinError 2。要写 ":\\\\"。
+
+50.**缓存不要放在会被清理的目录里。**
+    实测：仓库缓存一开始放 .sandbox/eval_repos/humanize，
+    而 un_evals 开头的 clean_sandbox() 会清空整个 .sandbox/ ——
+    缓存被一起删掉，重跑就强依赖网络，网络一抖验证做不了。
+    放 .agent_data/（运行时数据目录）才对。
+
+51.**git 协议被挡时，HTTPS 下载 tarball 可以替代 clone。**
+    实测：这台机器 git clone 连 github 443 超时
+    （Failed to connect ... after 21100 ms），
+    但 Invoke-WebRequest / urllib 走系统代理能通。
+    改用 codeload 的 tar.gz，一次 GET 即可，也不需要 git 历史
+    （这个验证本来就不读历史，只回退源码）。

@@ -269,7 +269,7 @@ project_map(token_budget=8000) ← 项目大时给多点
 后者要模型自己判断读哪个文件、改哪一行、怎么验证。
 
 ```powershell
-# 10 个任务：修 bug / 加函数 / 修 import / 跨文件改名 / 写测试 / 多文件重构
+# 18 个任务：修 bug / 加函数 / 修 import / 跨文件改名 / 写测试 / 多文件重构
 .\venv\Scripts\python.exe scripts\verify_real_tasks.py
 
 # 先跑 3 个试试（省钱）
@@ -286,6 +286,42 @@ project_map(token_budget=8000) ← 项目大时给多点
 > 这个验证抓到过一个离线评估看不见的真 bug：
 > `create_coding_tools(workspace=...)` 的 `workspace` 参数完全无效，
 > agent 改不到沙箱里的文件。默认工作区恰好是项目根，所以离线全绿。
+
+### 4. 真项目 issue 验证（最接近实际用法）
+
+上面 18 个任务都是我构造的小项目。**真项目不一样**：有历史包袱、
+命名不是我选的、bug 是真实发生过的。
+
+这个脚本在 [python-humanize](https://github.com/python-humanize/humanize)
+上重跑它的历史 bug（issue #346 / #295）：
+
+```powershell
+.\venv\Scripts\python.exe scripts\verify_real_issues.py
+```
+
+做法是：把上游的修复**回退**掉，让 agent 重新修，判定用**项目自己的测试**。
+
+前两步很关键，缺一个这个验证就不可信：
+
+1. 回退后**必须先确认测试失败** —— 否则 bug 没复现，任务无效
+2. 修完**必须确认没弄坏其他测试** —— 否则可能只是让某个断言变绿
+
+实测：**2/2 通过**（85 秒 / 90 秒）。判定可信度由
+`evals/checks/verify_issue_judgment.py` 反证（不花 API 钱）：
+
+- 不回退 → 测试通过（判定没坏）
+- 回退不修 → 必须失败
+- 用「抄近路」的方式修 → **整个测试文件**必须抓住
+
+> 真实任务里 agent 的耗时明显更高：85~90 秒，而构造任务是 3~40 秒。
+> 真项目要读更长的文件、跨越 i18n/类型标注等干扰，成本是真实的。
+>
+> **一个容易误判的坑**：agent 在 bash 里用的是全局 `python`，
+> 而判定测试如果用 venv 的 `python`，两边装的包不同 ——
+> 会出现「agent 花 9 轮反复 pip install 装依赖，最后轮数耗尽」，
+> 看起来像不会修，其实是环境不对等。
+> 修法是给全局 python 装齐依赖，且判定也用**同一个解释器**。
+> 修完之后同一个任务从 655 秒失败变成 90 秒通过。
 
 ---
 

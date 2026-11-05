@@ -156,6 +156,16 @@ EXAMPLE_PATHS = {
     "test_x.py", "src/main.py", "x.py", "foo.py",
 }
 
+# **外部项目的文件路径**，不是本项目的。
+# 文档里会提到 humanize 的 `tests/test_time.py`、`src/humanize/number.py`
+# 这类路径 —— 它们真实存在，只是在**另一个仓库**里，
+# 拿本项目根去 os.path.exists 必然失败。
+# 按前缀排除，而不是逐个枚举（将来会加更多外部项目）。
+EXTERNAL_PREFIXES = (
+    "tests/",          # humanize 等外部项目的测试目录
+    "src/humanize/",   # humanize 的源码
+)
+
 
 def _resolve_ref(ref: str) -> str:
     """把文档里的文件名解析成实际路径。
@@ -178,6 +188,9 @@ refs = set()
 for text in (arch, readme, agents):
     refs |= set(re.findall(r"`([\w/]+\.py)`", text))
 refs = {r for r in refs if "/" in r or r in KNOWN_SIMPLE} - EXAMPLE_PATHS
+# 排除外部项目的路径（见 EXTERNAL_PREFIXES 的说明）
+refs = {r for r in refs
+        if not any(r.startswith(p) for p in EXTERNAL_PREFIXES)}
 
 missing_files = [r for r in sorted(refs)
                  if not os.path.exists(_resolve_ref(r))]
