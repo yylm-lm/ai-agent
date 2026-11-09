@@ -123,10 +123,33 @@ class _Handler(BaseHTTPRequestHandler):
             self._drop()
             return
         if item.get("error") == "401":
-            self._json(401, {"error": {"message": "Invalid API key"}})
+            # 故意在错误消息里回显 key —— 用来验证服务端会不会把
+            # 上游回显的密钥原样传给前端（真实网关确实这么干过）。
+            self._json(401, {"error": {"message": (
+                "Invalid API key provided: "
+                "sk-leaked000000000000000000000000")}})
             return
         if item.get("error") == "500":
             self._json(500, {"error": {"message": "boom"}})
+            return
+        if item.get("error") == "bad_json":
+            # 返回 200 但 body 不是合法 JSON：模拟网关吐了半截 HTML
+            # 或截断的响应。客户端解析时会抛 JSONDecodeError。
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"choices": [{"message": {broken')
+            return
+        if item.get("error") == "dns":
+            # DNS 失败无法在这个本地 server 内模拟（它就在本机），
+            # 由评估直接构造对应异常类型来测。这里保留语义占位。
+            self._json(500, {"error": {"message": "dns"}})
+            return
+        if item.get("error") == "slow":
+            # 挂着不返回，让客户端超时。用于验证「超时」分支可重试。
+            import time as _t
+            _t.sleep(float(item.get("delay") or 30))
+            self._json(200, {"choices": []})
             return
 
         text = item.get("text") or ""

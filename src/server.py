@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -32,6 +33,7 @@ from paths import bootstrap  # noqa: E402
 bootstrap()
 
 import app_settings  # noqa: E402
+import policy  # noqa: E402
 
 
 def _resource_dir() -> str:
@@ -188,7 +190,13 @@ class Runtime:
         cm_module.context_manager = agent_mvp.context_manager
 
         # 5. 工具：必须显式传工作区，否则 shell 跑在安装目录。
-        coding_tools = agent_mvp.create_coding_tools(workspace=self.workspace)
+        #    模式与权限在这一层注入 —— 工具构造时就带上策略，
+        #    所以 CLI / app / 评估集都走同一套规则（见 agent_mvp._apply_policy）。
+        mode, permission = policy.normalize(
+            self.settings.get("mode"), self.settings.get("permission"))
+        self.mode, self.permission = mode, permission
+        coding_tools = agent_mvp.create_coding_tools(
+            workspace=self.workspace, mode=mode, permission=permission)
         memory_tools = agent_mvp.create_memory_tools()
 
         import sqlite3
@@ -224,13 +232,46 @@ class Runtime:
                     cold_store=cold_store,
                     rolling_state_store=rolling,
                 ),
-                HumanInTheLoopMiddleware(interrupt_on=agent_mvp.CONFIRM_TOOLS),
+                HumanInTheLoopMiddleware(
+                    interrupt_on=self._interrupt_on()),
                 ToolErrorMiddleware(on_error=agent_mvp.on_tool_error),
             ],
             checkpointer=saver,
             context_schema=agent_mvp.Context,
         )
         self._ctx = agent_mvp.Context(user_id=LOCAL_USER_ID)
+
+    def _interrupt_on(self) -> dict:
+        """按当前模式/权限决定哪些工具要中断等确认。
+
+        `HumanInTheLoopMiddleware` 收的是一份静态映射，
+        **没法按单次调用的参数判断**。所以 run_command 的处理只能粗一档：
+        - 非只读权限下，`run_command` 始终列为「要确认」。
+          真正的只读命令（ls/git status）在我们的 `check_command`
+          里本是免确认的，这里会多问一次 —— 这是有意的取舍：
+          问多一次的代价是点一下，问漏一次的代价是 `rm -rf` 没人看见。
+        - 只读权限 / 计划模式下不列任何工具：那些写操作在
+          `_apply_policy` 的工具层就被拒了，走不到中断这一步。
+
+        更细的「只读命令不问」判断在 `policy.needs_approval()`
+        里，供不经 HumanInTheLoop 的入口（CLI、评估）使用。
+        """
+        if self.mode == policy.MODE_PLAN \
+                or self.permission == policy.PERM_READONLY:
+            return {}
+        # **必须用 self._agent_mvp**：本方法是独立方法，
+        # `build()` 里那个 `import agent_mvp` 是局部名字，出了函数就没了。
+        # 直接写 `agent_mvp.CONFIRM_TOOLS` 会 NameError，而它发生在
+        # Runtime 构建期 —— 表现是「app 起来了但什么都点不动」。
+        confirm = dict(self._agent_mvp.CONFIRM_TOOLS)
+        if self.permission != policy.PERM_FULL:
+            confirm["run_command"] = True
+        else:
+            # 完全权限：写文件不再问，但命令仍然问（它能做写文件做不到的事）
+            confirm.pop("write_file", None)
+            confirm.pop("patch_file", None)
+            confirm["run_command"] = True
+        return confirm
 
     # ---- 访问器 ----
     @property
@@ -248,14 +289,25 @@ class Runtime:
         }
 
     def tool_meta(self) -> list[dict]:
-        confirm = getattr(self._agent_mvp, "CONFIRM_TOOLS", {})
+        """每个工具的元信息。
+
+        `needs_approval` 必须反映**当前模式/权限下的真实行为**，
+        不能直接读 CONFIRM_TOOLS —— 否则完全权限下前端仍显示
+        「需要确认」，而实际上不问了。用户看到的和实际发生的
+        对不上，是最容易让人不信任的一类 bug。
+        """
         out = []
         for t in self.tools:
             doc = (getattr(t, "description", "") or "").strip()
             out.append({
                 "name": t.name,
                 "description": (doc.splitlines() or [""])[0][:140],
-                "needs_approval": bool(confirm.get(t.name)),
+                # run_command 按命令内容决定，这里给「最坏情况」：
+                # 它确实可能问，所以标 True，由前端文案解释。
+                "needs_approval": policy.needs_approval(
+                    self.mode, self.permission, t.name, {}),
+                "blocked": not policy.check(
+                    self.mode, self.permission, t.name, {})[0],
             })
         return out
 
@@ -449,31 +501,7 @@ def _run(payload, config: dict, ctx, runtime: Runtime):
                 put("done", {"message": "本轮完成"})
                 break
         except Exception as exc:  # noqa: BLE001
-            name = type(exc).__name__
-            if "Recursion" in name or "recursion" in str(exc).lower():
-                put("error", {"message": (
-                    f"达到工具调用上限（{runtime.settings.get('max_tool_rounds')} 轮），"
-                    "本轮已停止。历史已保留，建议把任务拆小一点。")})
-            elif "401" in str(exc) or "api key" in str(exc).lower():
-                put("error", {"message": (
-                    "模型接口鉴权失败。请检查设置里的 API key 与 base_url。"),
-                    "detail": str(exc)[:500]})
-            elif "connect" in str(exc).lower() or _is_transient_network(exc):
-                # 网络抖动很常见（尤其在国内直连境外 API），
-                # 原始异常只有 "Connection error."，对用户毫无意义。
-                # retriable 让前端显示「重试」按钮 —— 免得重新打一遍字。
-                put("error", {"message": (
-                    "连不上模型接口。检查网络 / base_url，"
-                    "或换个中转地址后重试。"),
-                    "retriable": True,
-                    "detail": str(exc)[:500]})
-            elif "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
-                put("error", {"message": "模型接口超时，稍后可以重试。",
-                              "retriable": True,
-                              "detail": str(exc)[:500]})
-            else:
-                put("error", {"message": f"{name}: {exc}",
-                              "detail": str(exc)[:800]})
+            put("error", _classify_error(exc, runtime))
         finally:
             events.put(None)
             # **worker 结束本身就应释放锁**：不能只依赖 generator 的
@@ -595,6 +623,161 @@ def _is_transient_network(exc: Exception) -> bool:
     return any(marker in text for marker in _TRANSIENT_MARKERS)
 
 
+# 上游返回的 HTTP 状态码（形如 `Error code: 502`）。
+# 为什么必须单独识别：langchain/openai 抛的是 `OpenAIAPIError`，
+# 消息里只有 "Error code: 502"，**不含 connect / timeout 这些词**。
+# 于是落进最后的 `else` 分支，用户看到的是
+# `OpenAIAPIError: Error code: 502` —— 无法理解、也没有重试按钮。
+# 实测：fake 服务返回 502 时，错误分类三条断言全挂。
+_HTTP_STATUS_PATTERN = re.compile(r"(?:error code|status code)[:\s]+(\d{3})")
+
+# 这些状态码代表「服务端/网关临时问题」，等一下重试可能就通了。
+_TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+# 这些代表请求本身有问题，重试无意义。
+_PERMANENT_STATUS = frozenset({400, 401, 403, 404, 405, 413, 422})
+
+
+def _http_status_of(exc: Exception) -> int | None:
+    """从异常里抽出上游 HTTP 状态码；抽不到返回 None。"""
+    text = f"{type(exc).__name__} {exc}"
+    match = _HTTP_STATUS_PATTERN.search(text.lower())
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _classify_error(exc: Exception, runtime=None) -> dict:
+    """把异常翻译成给用户看的一条 error 事件。
+
+    为什么单独成函数
+    --------------
+    原来是一串 `elif` 写在 `except` 里，有三问题：
+      1. **漏掉上游状态码**（`Error code: 502` 不含 connect/timeout
+         这些词，落进最后的 else，用户看到 `OpenAIAPIError: Error code: 502`）；
+      2. 分支顺序靠字符串匹配，`401` 判断在 `connect` 之前才能不被吞
+         —— 这种隐式依赖很容易被后来的改动破坏；
+      3. 无法单独测试（必须跑起整轮对话）。
+
+    输出约定：
+      message    给用户看的中文，必须可行动
+      detail     原始异常（**已脱敏**），供排查
+      retriable  true = 前端显示「重试」按钮
+    """
+    name = type(exc).__name__
+    text = f"{name} {exc}".lower()
+    status = _http_status_of(exc)
+
+    # --- 工具调用上限（不是"错误"，是预算用尽）---
+    if "recursion" in text:
+        limit = 25
+        if runtime is not None:
+            try:
+                limit = int(runtime.settings.get("max_tool_rounds") or 25)
+            except (TypeError, ValueError):
+                limit = 25
+        return {"message": (
+            f"达到工具调用上限（{limit} 轮），本轮已停止。"
+            "历史已保留，建议把任务拆小一点。")}
+
+    # --- 鉴权 ---
+    if status in (401, 403) or "unauthorized" in text \
+            or "api key" in text or "invalid_api_key" in text:
+        return {
+            "message": "模型接口鉴权失败。请检查设置里的 API key 与 base_url。",
+            "detail": _safe_detail(exc, 500),
+            "retriable": False,
+        }
+
+    # --- 超时（要在「网络」之前判：超时消息里也可能有 connect 字样）---
+    if status == 408 or "timeout" in text or "timed out" in text:
+        return {
+            "message": "模型接口超时，稍后可以重试。",
+            "detail": _safe_detail(exc, 500),
+            "retriable": True,
+        }
+
+    # --- 上游状态码（langchain 抛 OpenAIAPIError，消息里只有 Error code: N）---
+    if status is not None:
+        if status in _TRANSIENT_STATUS:
+            hint = {
+                429: "请求太频繁，等几秒再试。",
+                500: "模型服务端出错。",
+                502: "模型网关返回 502（上游挂了或中转地址不对）。",
+                503: "模型服务暂时不可用。",
+                504: "模型网关超时。",
+            }.get(status, "模型服务临时不可用。")
+            return {
+                "message": f"{hint}（HTTP {status}）可稍后重试。",
+                "detail": _safe_detail(exc, 500),
+                "retriable": True,
+            }
+        if status in _PERMANENT_STATUS:
+            return {
+                "message": (
+                    f"模型接口拒绝了请求（HTTP {status}）。"
+                    "检查 base_url / 模型名称是否与供应商一致。"),
+                "detail": _safe_detail(exc, 500),
+                "retriable": False,
+            }
+        return {
+            "message": f"模型接口返回 HTTP {status}。可稍后重试。",
+            "detail": _safe_detail(exc, 500),
+            "retriable": True,
+        }
+
+    # --- 连接层 ---
+    if "connect" in text or _is_transient_network(exc) \
+            or "getaddrinfo" in text or "name or service not known" in text:
+        # 网络抖动很常见（尤其在国内直连境外 API），
+        # 原始异常只有 "Connection error."，对用户毫无意义。
+        # retriable 让前端显示「重试」按钮 —— 免得重新打一遍字。
+        return {
+            "message": ("连不上模型接口。检查网络 / base_url，"
+                        "或换个中转地址后重试。"),
+            "detail": _safe_detail(exc, 500),
+            "retriable": True,
+        }
+
+    # --- 兜底：仍要给可读的名字，不要把裸异常当成唯一信息 ---
+    return {
+        "message": f"{name}：{_redact(str(exc))[:200]}",
+        "detail": _safe_detail(exc, 800),
+    }
+
+
+_KEY_PATTERN = re.compile(r"\b(sk-[A-Za-z0-9_\-]{6,}|"
+                          r"Bearer\s+[A-Za-z0-9_\-\.]{10,})")
+
+
+def _redact(text: str) -> str:
+    """把错误详情里的密钥抹掉。
+
+    为什么要这一步
+    --------------
+    错误分支会把原始异常写进 SSE 的 `detail` 字段回显给前端。
+    多数供应商的报错是安全的（"Invalid API key"），但**有些网关会把
+    你提交的 key 原样回显在错误消息里**（例如
+    `Incorrect API key provided: sk-abcdef...xyz`）。一旦发生，
+    密钥就出现在浏览器、截图、以及任何贴出来的 issue 里。
+
+    实测教训（项目历史）：曾有 `.env` 被写成 1 个字节，导致真实 API
+    测试静默失效。密钥出现在不该出现的地方，代价远高于漏掉一点细节。
+
+    只做两件事：抹掉 `sk-...` 与 `Bearer ...`；保留其余内容供排查。
+    """
+    if not text:
+        return text
+    return _KEY_PATTERN.sub("[已隐去]", text)
+
+
+def _safe_detail(exc: Exception, limit: int = 500) -> str:
+    """给前端的错误详情：截断 + 脱敏。"""
+    return _redact(str(exc)[:limit])
+
+
 # 同一时刻只允许一轮；第二个请求直接 409。
 TURN_LOCK = threading.Lock()
 _turn_state: dict = {"session": "", "cancel": threading.Event()}
@@ -659,6 +842,10 @@ def _stream(inner, session_id: str) -> StreamingResponse:
 def get_settings():
     settings = current_settings()
     view = app_settings.public_view(settings)
+    # 模式/权限的描述一并发给前端：开关的档位、文案、提示都由 policy
+    # 单一来源生成，避免前端再抄一份中文导致两处不一致。
+    view["policy"] = policy.describe(
+        settings.get("mode"), settings.get("permission"))
     try:
         runtime = get_runtime()
         view.update(runtime_ready=True, health=runtime.health,
@@ -695,6 +882,44 @@ def put_settings(patch: dict):
         return JSONResponse(status_code=400, content={
             "ok": False, "detail": f"{type(exc).__name__}: {exc}",
             "settings": app_settings.public_view(settings)})
+
+
+@app.post("/api/policy")
+def set_policy(body: dict):
+    """切换模式 / 权限。
+
+    不走 `/api/settings`：那个接口会重建整个运行时（重新装记忆库、
+    重开 sqlite、重建冷存储），切个开关不该有这种代价。
+    这里只换工具门禁与中断表，然后**保留同一份 checkpoint**——
+    用户的会话不会因为切了模式就丢。
+
+    为什么必须重建而不是改标志位：模式和权限是在
+    `create_coding_tools()` 构造时注入闭包的（见 agent_mvp
+    `_apply_policy`），`HumanInTheLoopMiddleware.interrupt_on`
+    也是构造期参数。改标志位不足以让它们生效。
+    """
+    if TURN_LOCK.locked():
+        raise HTTPException(status_code=409, detail="有任务在跑，先停止再切换")
+
+    mode, permission = policy.normalize(body.get("mode"), body.get("permission"))
+    try:
+        app_settings.save({"mode": mode, "permission": permission})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    global _runtime
+    with _runtime_lock:
+        _runtime = None
+    try:
+        runtime = get_runtime()
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+    return {
+        "ok": True,
+        "policy": policy.describe(mode, permission),
+        "tools": runtime.tool_meta(),
+    }
 
 
 @app.post("/api/settings/test")
@@ -759,27 +984,105 @@ def test_settings(patch: dict | None = None):
     return {"ok": True, "models": models, "model": model}
 
 
+def _is_git_repo(path: str) -> bool:
+    """是不是一个 git 仓库根（选工作区时这个信号很有用）。"""
+    return os.path.isdir(os.path.join(path, ".git"))
+
+
 @app.get("/api/fs/dirs")
 def list_dirs(path: str = ""):
-    """工作区选择器：只列目录，不读文件内容。"""
-    target = os.path.abspath(path or os.path.expanduser("~"))
+    r"""目录选择器：只列目录，不读文件内容。
+
+    `path` 留空 = 列出**驱动器 / 常用位置**（Windows 下 C:\、D:\ 等，
+    其它平台给 / 与用户目录）。这是「浏览」按钮打开时该看到的东西 ——
+    原来直接列用户目录，用户想选 D 盘还得自己输路径。
+
+    返回里带 `writable`：选了一个只读目录时（Program Files、网络盘），
+    前端可以立刻提示，而不是等到保存时才报错。
+    """
+    # --- 空路径：给根位置列表 ---
+    if not path:
+        roots: list[dict] = []
+        if os.name == "nt":
+            import string
+
+            for letter in string.ascii_uppercase:
+                drive = f"{letter}:\\"
+                if os.path.isdir(drive):
+                    roots.append({"name": drive, "path": drive})
+        else:
+            roots.append({"name": "/", "path": "/"})
+        home = os.path.expanduser("~")
+        if os.path.isdir(home):
+            roots.append({"name": "用户目录", "path": home})
+        common = [
+            ("桌面", os.path.join(home, "Desktop")),
+            ("文档", os.path.join(home, "Documents")),
+            ("项目 / Workspace", os.path.join(home, "workspace")),
+        ]
+        for label, p in common:
+            if os.path.isdir(p):
+                roots.append({"name": label, "path": p})
+        return {"path": "", "parent": "", "dirs": roots, "roots": True,
+                "home": home, "writable": False}
+
+    target = os.path.abspath(os.path.expanduser(path))
     if not os.path.isdir(target):
-        raise HTTPException(status_code=400, detail="不是目录")
+        raise HTTPException(
+            status_code=400,
+            detail=f"这个路径不存在或不是目录：{target}")
+
     entries = []
     try:
-        names = sorted(os.listdir(target))
+        names = sorted(os.listdir(target),
+                       key=lambda n: (not n.lower().startswith("a"),
+                                      n.lower()))
     except PermissionError:
-        raise HTTPException(status_code=403,
-                            detail="没有权限读取该目录") from None
+        raise HTTPException(
+            status_code=403,
+            detail=f"没有权限读取：{target}。"
+                   "（系统保护目录 / 其他账户的目录常见此情况）") from None
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"读取失败 {target}：{type(exc).__name__}") from None
+
     for name in names:
-        if name.startswith("."):
+        # 不再一律跳过点开头的目录：`.config`、`.github` 也可能就是
+        # 用户要选的目标。改成只跳过明确的系统噪声。
+        if name in (".", "..", "System Volume Information", "$RECYCLE.BIN"):
             continue
         full = os.path.join(target, name)
-        if os.path.isdir(full) and not os.path.islink(full):
-            entries.append({"name": name, "path": full})
+        if not os.path.isdir(full):
+            continue
+        entries.append({
+            "name": name,
+            "path": full,
+            # 前端用它显示一个 git 标记，帮助识别「这是个项目」
+            "is_git": _is_git_repo(full),
+        })
+
+    # 可写性探测：直接尝试创建再删除，比查 ACL 更准（跨平台也可用）。
+    writable = False
+    try:
+        probe = os.path.join(target, ".ad_write_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        writable = True
+    except OSError:
+        writable = False
+
     parent = os.path.dirname(target.rstrip(os.sep)) or target
-    return {"path": target, "parent": parent, "dirs": entries,
-            "home": os.path.expanduser("~")}
+    return {
+        "path": target,
+        "parent": parent,
+        "dirs": entries,
+        "roots": False,
+        "home": os.path.expanduser("~"),
+        "is_git": _is_git_repo(target),
+        "writable": writable,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -836,23 +1139,141 @@ def _hydrate(messages: list) -> list[dict]:
     return items
 
 
+def _workspace_db_paths() -> list[str]:
+    """所有**已知工作区**的会话库路径。
+
+    为什么要跨工作区读
+    ------------------
+    每个工作区把数据存在自己的 `.agent_data/agent.db`（见 `Runtime.data_dir`），
+    所以「切换工作区后会话消失」在物理上是正常的 —— 数据确实在另一个库里。
+    但用户的期望是「我在这个 app 里做过的会话，还能找到」，
+    而不是「换个目录历史就没了」。
+
+    数据来源两处：
+      1. 当前设置里的工作区（一定有）
+      2. `AGENT_DATA_DIR/workspaces/<hash>` 里出现过的（只读工作区的降级位置）
+    两者取并集，并按真实路径去重 —— 同一个目录只算一次。
+    """
+    from app_settings import data_dir as app_data_dir
+
+    paths: list[str] = []
+    current = current_settings().get("workspace") or ""
+    if current:
+        paths.append(os.path.join(current, ".agent_data", "agent.db"))
+    fallback_root = os.path.join(app_data_dir(), "workspaces")
+    if os.path.isdir(fallback_root):
+        for name in os.listdir(fallback_root):
+            candidate = os.path.join(fallback_root, name, "agent.db")
+            if os.path.exists(candidate):
+                paths.append(candidate)
+    # 只保留存在的、去重后的
+    seen, out = set(), []
+    for p in paths:
+        real = os.path.realpath(p)
+        if real in seen or not os.path.exists(real):
+            continue
+        seen.add(real)
+        out.append(real)
+    return out
+
+
+def _read_sessions_from_db(db_path: str) -> list[dict]:
+    """从某个 agent.db **只读**列出会话。
+
+    刻意不构建 Runtime / agent：
+    - 构建 Runtime 会装记忆库、开 sqlite、可能触发模型缓存加载，
+      为「列个标题」付这个代价太贵，而且会串改全局状态。
+    - 别的库可能正被另一个进程写着，只读打开更安全。
+    `mode=ro` 让 sqlite 以只读方式打开；库被占用时直接跳过，不让整个列表失败。
+    """
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from context_manager import message_content
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
+                               check_same_thread=False, timeout=3.0)
+    except sqlite3.Error:
+        return []
+
+    try:
+        rows = conn.execute(
+            "SELECT thread_id, MAX(checkpoint_id) FROM checkpoints "
+            "WHERE checkpoint_ns = '' GROUP BY thread_id "
+            "ORDER BY MAX(checkpoint_id) DESC LIMIT 100"
+        ).fetchall()
+    except sqlite3.Error:
+        conn.close()
+        return []
+
+    saver = SqliteSaver(conn)
+    sessions: list[dict] = []
+    for thread_id, _last in rows:
+        if str(thread_id) == "user_001" or not str(thread_id).startswith(
+                f"{LOCAL_USER_ID}:"):
+            # 不是本 app 的会话（CLI 留下的 thread_id 格式不同），跳过。
+            continue
+        sid = _session_of(str(thread_id))
+        try:
+            cp = saver.get_tuple({"configurable": {"thread_id": thread_id}})
+        except Exception:  # noqa: BLE001
+            continue
+        if not cp or not cp.checkpoint:
+            continue
+        channel = cp.checkpoint.get("channel_values") or {}
+        messages = channel.get("messages") or []
+        if not messages:
+            continue
+
+        title = ""
+        for msg in messages:
+            if str(getattr(msg, "type", "")) in ("human", "user"):
+                title = str(message_content(msg) or "").strip()
+                break
+        sessions.append({
+            "id": sid,
+            "title": (title[:60] or "新会话"),
+            "messages": len(messages),
+            "pending": False,     # 别的库里的会话不可能正在本轮等待确认
+        })
+    conn.close()
+    return sessions
+
+
 @app.get("/api/sessions")
 def list_sessions():
+    """会话列表，**按工作区分组**。
+
+    返回结构：
+      groups: [{workspace, db, current, sessions: [...]}]
+      sessions: 所有会话的平铺列表（兼容旧前端）
+
+    `current` 标记哪一组是当前工作区 —— 前端默认展开它。
+    为什么要分组：切工作区后数据确实在另一个库里，
+    平铺会让用户以为「历史被删了」。
+    """
     try:
         runtime = get_runtime()
     except HTTPException:
-        return {"sessions": [], "runtime_ready": False}
+        return {"sessions": [], "groups": [], "runtime_ready": False}
     except Exception as exc:  # noqa: BLE001
-        return {"sessions": [], "runtime_ready": False,
+        return {"sessions": [], "groups": [], "runtime_ready": False,
                 "error": f"{type(exc).__name__}: {exc}"}
 
+    current_ws = os.path.realpath(current_settings().get("workspace") or "")
+    current_db = os.path.realpath(runtime.data_path("agent.db"))
+
+    groups: list[dict] = []
+    flat: list[dict] = []
+
+    # 当前工作区：用已构建的 runtime（能算出 pending，最准确）
     rows = runtime._saver.conn.execute(
         "SELECT thread_id, MAX(checkpoint_id) FROM checkpoints "
         "WHERE checkpoint_ns = '' GROUP BY thread_id "
         "ORDER BY MAX(checkpoint_id) DESC LIMIT 100"
     ).fetchall()
 
-    sessions = []
+    current_sessions: list[dict] = []
     for thread_id, _last in rows:
         sid = _session_of(thread_id)
         try:
@@ -875,13 +1296,39 @@ def list_sessions():
             if str(getattr(msg, "type", "")) in ("human", "user"):
                 title = str(getattr(msg, "content", "") or "").strip()
                 break
-        sessions.append({
+        current_sessions.append({
             "id": sid,
             "title": (title[:60] or "新会话"),
             "messages": len(messages),
             "pending": has_pending,
         })
-    return {"sessions": sessions, "runtime_ready": True}
+
+    groups.append({
+        "workspace": current_ws or "(未设置)",
+        "db": current_db,
+        "is_current": True,
+        "sessions": current_sessions,
+    })
+    flat.extend(current_sessions)
+
+    # 其他工作区：只读扫描
+    for db in _workspace_db_paths():
+        if os.path.realpath(db) == current_db:
+            continue
+        other = _read_sessions_from_db(db)
+        if not other:
+            continue
+        ws = os.path.dirname(os.path.dirname(db))   # .../<ws>/.agent_data/agent.db
+        groups.append({
+            "workspace": ws,
+            "db": os.path.realpath(db),
+            "is_current": False,
+            "sessions": other,
+        })
+        for s in other:
+            flat.append({**s, "workspace": ws})
+
+    return {"sessions": flat, "groups": groups, "runtime_ready": True}
 
 
 @app.get("/api/sessions/{session_id}")

@@ -221,7 +221,7 @@ def eval_desktop_app(r) -> None:
     残留中断 409 / discard / 取消 / 会话列表与回放 / 删除 /
     只读工作区降级 / 连接抖动重试 / 前端页面完整性
     """
-    print("\n[18/19] 桌面 app（离线）")
+    print("\n[18/24] 桌面 app（离线）")
 
     env = DeskEnv()
     try:
@@ -240,6 +240,8 @@ def eval_desktop_app(r) -> None:
     _eval_readonly_workspace(r)
     _eval_concurrent_turns(r)
     _eval_disconnect_lock_release(r)
+    _eval_policy_switch(r)
+    _eval_settings_save_runtime(r)
 
 
 # --- ① 设置与连接测试 ---
@@ -547,6 +549,37 @@ def _eval_frontend_page(env: DeskEnv, r) -> None:
         r.fail(f"前端缺关键部件：{missing}")
     r.suite("前端关键部件齐全", ok, f"{len(required)} 项")
 
+    # --- 首次启动向导（D2）---
+    # 只检查静态 HTML 里有没有这套引导，**不检查它何时弹出**
+    # （那需要真实浏览器执行 JS，见下面「向导逻辑」的独立断言）。
+    # 为什么仍要查：如果页面里根本没有这些元素，
+    # `maybeShowWelcome()` 会静默什么都不做 —— 测了等于没测。
+    welcome_parts = ('id="welcome"', "wcGo", "wcSkip", "maybeShowWelcome")
+    w_missing = [x for x in welcome_parts if x not in html]
+    ok_we = not w_missing
+    if not ok_we:
+        r.fail(f"首次启动向导缺部件：{w_missing}")
+    r.suite("首次启动向导部件齐全", ok_we, f"{len(welcome_parts)} 项")
+
+    # 引导文案必须**具体**：给出可复制的 base_url / model / key 指引。
+    # 「请配置 API」这种空话等于没有引导。
+    # 注意大小写：页面里写的是 `%LOCALAPPDATA%`（环境变量风格），
+    # 断言必须与之完全一致，否则会误报「缺具体信息」。
+    guidance_markers = ("api.deepseek.com", "deepseek-flash",
+                        "%LOCALAPPDATA%", "11434")
+    g_missing = [x for x in guidance_markers if x not in html]
+    ok_guide = not g_missing
+    if not ok_guide:
+        r.fail(f"引导文案缺具体信息：{g_missing}")
+    r.suite("引导文案给出可复制的配置", ok_guide,
+            f"{len(guidance_markers)} 项")
+
+    # 触发条件必须依据「真的没有 key」，不能用别的近似条件
+    ok_trigger = ("has_api_key" in html) and ("maybeShowWelcome(" in html)
+    if not ok_trigger:
+        r.fail("向导触发条件未接 has_api_key")
+    r.suite("向导按 has_api_key 触发", ok_trigger)
+
 
 # --- ⑩ 只读工作区降级 ---
 
@@ -655,3 +688,161 @@ def _eval_disconnect_lock_release(r) -> None:
         r.suite("断开后锁释放", ok)
     finally:
         env.stop()
+
+
+# --- ⑫ 模式 / 权限切换 ---
+
+def _eval_policy_switch(r) -> None:
+    """切换模式与权限，且**必须在限定时间内返回**。
+
+    守护的真 bug（本次实测抓到）：
+    `app_settings.save()` 原来用 `tempfile.mkstemp()`，而在这台机器上
+    `tempfile.gettempdir()` 返回项目根目录，在该目录创建临时文件会
+    **永久挂起**（不是抛异常）。表现是点一下模式开关，整个 app
+    再也点不动，服务端日志一片安静。
+    所以这里除了断言"切对了"，还必须断言"**秒回**" ——
+    只断言最终状态的话，挂起 30 秒后超时也能算失败，但那是测试超时
+    而不是明确的时间断言，定位起来会绕远路。
+    """
+    env = DeskEnv()
+    try:
+        env.fake.push({"text": "ok"})
+        with httpx.Client(timeout=20.0) as c:
+            # 切到计划模式
+            t0 = time.time()
+            resp = c.post(env.url + "/api/policy",
+                          json={"mode": "plan", "permission": "workspace"})
+            dur = time.time() - t0
+            data = resp.json()
+            pol = data.get("policy") or {}
+
+            ok_fast = resp.status_code == 200 and dur < 5.0
+            if not ok_fast:
+                r.fail(f"切模式未在 5 秒内返回：{resp.status_code} "
+                       f"{dur:.1f}s（疑似 save 挂起）")
+            r.suite("模式切换 5 秒内返回", ok_fast, f"{dur:.2f}s")
+
+            ok_mode = pol.get("mode") == "plan"
+            if not ok_mode:
+                r.fail(f"模式未切到 plan：{pol}")
+            r.suite("切到计划模式", ok_mode, pol.get("mode_label") or "")
+
+            # 计划模式下写工具必须标记 blocked
+            tools = {t["name"]: t for t in data.get("tools") or []}
+            wf = tools.get("write_file") or {}
+            ok_blk = wf.get("blocked") is True
+            if not ok_blk:
+                r.fail(f"计划模式下 write_file 未标记 blocked：{wf}")
+            r.suite("计划模式标记写工具为 blocked", ok_blk)
+
+            # 切到完全权限
+            resp2 = c.post(env.url + "/api/policy",
+                           json={"mode": "execute", "permission": "full"})
+            tools2 = {t["name"]: t for t in resp2.json().get("tools") or []}
+            wf2 = tools2.get("write_file") or {}
+            ok_full = wf2.get("blocked") is False
+            if not ok_full:
+                r.fail(f"完全权限下 write_file 仍 blocked：{wf2}")
+            r.suite("完全权限放行写文件", ok_full)
+
+            # 非法输入回退默认，不得 500
+            resp3 = c.post(env.url + "/api/policy",
+                           json={"mode": "nonsense", "permission": "god"})
+            pol3 = resp3.json().get("policy") or {}
+            ok_fallback = (resp3.status_code == 200
+                           and pol3.get("mode") == "execute"
+                           and pol3.get("permission") == "workspace")
+            if not ok_fallback:
+                r.fail(f"非法模式未回退默认：{resp3.status_code} {pol3}")
+            r.suite("非法模式/权限回退默认", ok_fallback)
+
+            # 切档后会话不丢
+            before = c.get(env.url + "/api/sessions").json()
+            c.post(env.url + "/api/policy",
+                   json={"mode": "plan", "permission": "readonly"})
+            after = c.get(env.url + "/api/sessions").json()
+            ok_keep = len(after.get("sessions") or []) >= \
+                len(before.get("sessions") or [])
+            if not ok_keep:
+                r.fail("切档后会话列表减少了")
+            r.suite("切档不影响会话", ok_keep)
+
+            # 还原，避免影响后续套件
+            c.post(env.url + "/api/policy",
+                   json={"mode": "execute", "permission": "workspace"})
+    finally:
+        env.stop()
+
+
+# --- ⑬ 配置保存不依赖 tempfile ---
+
+def _eval_settings_save_runtime(r) -> None:
+    """`app_settings.save()` 必须在限定时间内完成，且能原子写入。
+
+    为什么单独测：它被 `/api/settings`、`/api/policy` 两条路径调用，
+    任一处挂起都会让整个 app 卡死。批量保存还必须不撞临时文件名。
+
+    **必须用隔离数据目录**：默认会写 `%LOCALAPPDATA%/AgentDesk`
+    （真实用户配置），评估不该碰它；而且在受限环境里该目录可能
+    不可写，那会把「save 挂起」和「目录不可写」混成一个失败。
+    """
+    import threading
+
+    import app_settings
+
+    # 隔离数据目录（放 .sandbox 下，随评估清理）
+    tmp_root = tempfile.mkdtemp(prefix="appsettings_")
+    orig_env = os.environ.get("AGENT_DATA_DIR")
+    os.environ["AGENT_DATA_DIR"] = tmp_root
+
+    result: dict = {}
+
+    def work() -> None:
+        try:
+            t0 = time.time()
+            first = app_settings.save(
+                {"mode": "plan", "permission": "readonly"})
+            dur = time.time() - t0
+            second = app_settings.save(
+                {"mode": "execute", "permission": "workspace"})
+            result.update(ok=True, dur=dur,
+                          first=(first.get("mode"), first.get("permission")),
+                          second=(second.get("mode"),
+                                  second.get("permission")))
+        except Exception as exc:  # noqa: BLE001
+            result.update(ok=False, err=f"{type(exc).__name__}: {exc}")
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    th.join(timeout=10.0)
+
+    try:
+        if th.is_alive():
+            # 关键信号：线程还活着 = save 挂住了，不是慢
+            r.fail("app_settings.save() 10 秒未返回（tempfile 挂起？）")
+            r.suite("配置保存不挂起", False, "10s 超时")
+            return
+
+        ok = bool(result.get("ok")) and result.get("dur", 99) < 5.0
+        if not ok:
+            r.fail(f"配置保存失败：{result}")
+        r.suite("配置保存不挂起", ok, f"{result.get('dur', -1):.2f}s")
+
+        ok_round = result.get("first") == ("plan", "readonly") and \
+            result.get("second") == ("execute", "workspace")
+        if not ok_round:
+            r.fail(f"保存后读回不一致：{result.get('first')} "
+                   f"{result.get('second')}")
+        r.suite("配置保存后读回一致", ok_round)
+
+        # 临时文件不得残留（用过的手写 tmp 名必须都被 replace 掉）
+        leftovers = [n for n in os.listdir(tmp_root) if n.endswith(".tmp")]
+        ok_clean = not leftovers
+        if not ok_clean:
+            r.fail(f"保存后残留临时文件：{leftovers[:5]}")
+        r.suite("保存后无 .tmp 残留", ok_clean, f"{len(leftovers)} 个")
+    finally:
+        if orig_env is None:
+            os.environ.pop("AGENT_DATA_DIR", None)
+        else:
+            os.environ["AGENT_DATA_DIR"] = orig_env
