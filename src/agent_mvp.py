@@ -26,6 +26,7 @@ bootstrap()
 from langgraph.prebuilt import ToolRuntime
 from langgraph.types import Command
 
+import policy
 from context_manager import ContextManager, message_content, message_role
 from rolling_state import RollingStateStore, update_from_messages
 
@@ -1011,11 +1012,16 @@ def create_memory_tools():
     ]
 
 
-def create_coding_tools(workspace: str | None = None):
+def create_coding_tools(workspace: str | None = None,
+                        mode: str | None = None,
+                        permission: str | None = None):
     """把文件与终端工具包装成 LangChain 工具。
 
     workspace：这批工具操作的项目根目录。桌面 app 里它是用户选的项目；
     不传则用 `tools_fs.WORKSPACE_ROOT`（默认 agent 所在目录，CLI 行为不变）。
+
+    mode / permission：模式与权限（见 `policy.py`）。不传则用默认值
+    （execute + workspace），此时**不额外包装**，行为与改造前完全一致。
 
     **必须显式传给 ShellTools / GitTools**：这两个类的默认值是
     「模块所在目录」，不传就会在 agent 安装目录里跑命令，
@@ -1037,6 +1043,8 @@ def create_coding_tools(workspace: str | None = None):
     """
     from tools import FileTools, PathError
     from tools import CommandError, ShellTools
+
+    mode, permission = policy.normalize(mode, permission)
 
     fs = FileTools(workspace)
     shell = ShellTools(workspace)
@@ -1278,10 +1286,67 @@ def create_coding_tools(workspace: str | None = None):
         except Exception as exc:  # noqa: BLE001
             return f"[生成失败] {type(exc).__name__}: {exc}"
 
-    return [read_file, list_files, search_files, glob_files,
-            write_file, patch_file, run_command,
-            git_status, git_diff, git_commit, git_restore,
-            search_code, project_map]
+    tools = [read_file, list_files, search_files, glob_files,
+             write_file, patch_file, run_command,
+             git_status, git_diff, git_commit, git_restore,
+             search_code, project_map]
+    return _apply_policy(tools, mode, permission)
+
+
+def _apply_policy(tools: list, mode: str, permission: str) -> list:
+    """给工具套一层「模式 + 权限」门禁。
+
+    为什么用包装而不是在 middleware 里拦
+    ------------------------------------
+    中间件只覆盖 app 那条路径；CLI（main()）、评估集、以及将来任何
+    直接调 `create_coding_tools()` 的地方都会绕过。门禁放在**工具的
+    构造处**，就不存在「哪条入口忘了接」的问题。
+
+    为什么拒绝要 raise 而不是静默返回空
+    ----------------------------------
+    静默返回会让模型以为操作成功了，接着往下走 —— 计划模式下
+    它可能声称"已修改"而实际上一个字都没写。抛 ValueError 会被
+    `ToolErrorMiddleware` 转成工具错误消息喂回模型，模型能读到
+    "计划模式下不执行"，于是正确地改为输出方案。
+
+    实现方式：不开新包装类型，直接给每个工具的 `.func` 换成一个
+    先查策略再转调原函数的小闭包。`StructuredTool` 的 name /
+    description / args 全部保持原样，所以工具列表、文档表、
+    `tool_meta()` 都不受影响。
+    """
+    if mode == policy.DEFAULT_MODE and permission == policy.DEFAULT_PERMISSION:
+        return tools          # 默认策略下不额外包一层
+
+    for tool in tools:
+        name = getattr(tool, "name", "")
+        original = tool.func
+        if original is None:
+            continue
+
+        def make(tool_name: str, func):
+            def gated(*args, **kwargs):
+                # run_command 的判断需要看 command 参数，
+                # 这里把实参绑回形参名，供 policy 读取。
+                bound = {}
+                try:
+                    import inspect
+
+                    sig = inspect.signature(func)
+                    bound = dict(sig.bind_partial(*args, **kwargs).arguments)
+                except Exception:
+                    bound = dict(kwargs)
+                allowed, reason = policy.check(
+                    mode, permission, tool_name, bound)
+                if not allowed:
+                    raise ValueError(f"[策略拒绝] {reason}")
+                return func(*args, **kwargs)
+
+            gated.__name__ = getattr(func, "__name__", "gated")
+            gated.__doc__ = getattr(func, "__doc__", "")
+            return gated
+
+        tool.func = make(name, original)
+    return tools
 
 
 
