@@ -6,9 +6,14 @@
 <title>Agent Desk · 本地 coding agent</title>
 <meta name="description" content="本机的 coding agent：接入任意 OpenAI 兼容模型，读写你选定的项目目录，写文件前停下来等你确认。" />
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23111'/><path d='M28 68 L50 26 L72 68' stroke='%23d8a04a' stroke-width='9' fill='none' stroke-linecap='round'/></svg>" />
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500&family=Geist+Mono:wght@400&display=swap" rel="stylesheet" />
+<!-- 字体：**不引外网**。
+     这是一个「本地 coding agent」，README 明确写着可以在连不上外网的环境里跑。
+     原来引了 fonts.googleapis.com，本机实测不可达（连接被重置），后果是：
+       1. 首屏要等那两次请求超时，才回退到系统字体 —— 明显的白屏/抖动；
+       2. 回退栈是 `ui-serif, Georgia, serif`，中文环境落到**宋体**，
+          宋体的中文在屏幕上笔画细、横竖对比大，小字号下又灰又糊，
+          这才是"浅色模式看着不舒服"的主因（对比度本身是达标的）。
+     现在两层都改了：不请求外网字体，且回退栈优先中文字体（见 tokens.css）。 -->
 <style>
 /* Hallmark · shape: app screen · genre: atmospheric · theme: Lumen (deal 2/3, seed desktop-agent-chat-app-2595·a4213dff·2026-10-26·r0) · redesign: full
  * nav: kept shell, one toolbar over the transcript, sessions as a rail · signature: the run log, each step a ruled node
@@ -44,7 +49,18 @@
 
 
 /* Lumen, day drop: bone paper under ink, indigo signal, the verb in rose.
-   The theme ships two drops (lumen.md); the toggle switches between them. */
+   The theme ships two drops (lumen.md); the toggle switches between them.
+
+   浅色模式的可读性调优（实测，不是凭感觉）：
+   - `--color-muted` 从 50% → 44%：对比度 5.52:1 → 7.15:1。
+     5.52 其实过了 AA，但这个色大量用在 12px 小字（侧栏标签、
+     hint、说明文字）上，小字号 + 近纯白底 + 低字重，视觉重量太轻，
+     读起来"发灰发虚"。44% 在 12px 下仍然是"弱化"而不是"主要"，
+     层级没丢，但不再费眼。
+   - `--color-rule-2` 从 78% → 68%：对比度 1.84:1 → 2.65:1。
+     它用于按钮/输入框边框，属于非文本 UI 元素（WCAG 建议 ≥3:1）。
+     浅色下 1.84:1 的边框在普通屏幕上几乎看不见，按钮会像"没有边框"。
+     不直接上 3:1（64%）是为了保留"细线"的设计语言，但已明显可见。 */
 html[data-theme="light"]{
   color-scheme: light;
   --color-paper: oklch(97% 0.008 290);
@@ -52,9 +68,9 @@ html[data-theme="light"]{
   --color-paper-3: oklch(93% 0.012 290);
   --color-ink: oklch(18% 0.02 290);
   --color-ink-2: oklch(34% 0.022 290);
-  --color-muted: oklch(50% 0.02 290);
+  --color-muted: oklch(44% 0.02 290);
   --color-rule: oklch(88% 0.012 290);
-  --color-rule-2: oklch(78% 0.016 290);
+  --color-rule-2: oklch(68% 0.016 290);
   --color-accent: oklch(46% 0.24 268);
   --color-accent-2: oklch(56% 0.16 18);
   --color-accent-ink: oklch(99% 0.004 290);
@@ -77,9 +93,11 @@ html[data-theme="light"]{
     --color-paper-3: oklch(93% 0.012 290);
     --color-ink: oklch(18% 0.02 290);
     --color-ink-2: oklch(34% 0.022 290);
-    --color-muted: oklch(50% 0.02 290);
+    /* 与 html[data-theme="light"] 保持一致：跟随系统时必须同样可读，
+       否则"切浅色"和"系统是浅色"会出现两种不同观感。 */
+    --color-muted: oklch(44% 0.02 290);
     --color-rule: oklch(88% 0.012 290);
-    --color-rule-2: oklch(78% 0.016 290);
+    --color-rule-2: oklch(68% 0.016 290);
     --color-accent: oklch(46% 0.24 268);
     --color-accent-2: oklch(56% 0.16 18);
     --color-accent-ink: oklch(99% 0.004 290);
@@ -120,6 +138,17 @@ body{
   width:22px;height:22px;flex:0 0 22px;color:var(--color-accent);
 }
 .brand .name{font-weight:500;letter-spacing:-0.01em}
+/* 「运行时未就绪」的视觉标记。fillSettings() 一直在 toggle 这个 class，
+   但这条规则曾经完全不存在 —— 未就绪时界面没有任何标识，
+   用户只能靠顶部 banner 才发现，而 banner 也可能被忽略。
+   用左侧竖标（与 .sess.active 的 inset 阴影同一语言）表达状态。 */
+.brand.off .mark{color:var(--color-muted);opacity:.55}
+.brand.off .name{color:var(--color-muted)}
+.brand.off::after{
+  content:"未就绪";margin-left:var(--space-xs);
+  font-family:var(--font-outlier);font-size:var(--text-xs);
+  color:var(--color-error);white-space:nowrap;
+}
 .brand small{
   margin-left:auto;color:var(--color-muted);font-size:var(--text-xs);
   font-family:var(--font-outlier);overflow:hidden;text-overflow:ellipsis;
@@ -220,6 +249,237 @@ body{
   border:var(--rule-hair) solid var(--color-rule);
   border-radius:6px;
 }
+/* ---------- 首次启动向导 ---------- */
+#welcome{
+  position:fixed;inset:0;z-index:var(--z-modal);
+  display:none;place-items:center;
+  background:var(--color-scrim);padding:var(--space-md);
+}
+#welcome.show{display:grid}
+.wc-panel{
+  width:min(640px,100%);max-height:min(82vh,660px);overflow:auto;
+  background:var(--color-paper-2);
+  border:var(--rule-hair) solid var(--color-rule-2);
+  border-radius:var(--radius-card);
+  box-shadow:var(--shadow-pop);
+}
+.wc-head{
+  display:flex;align-items:center;gap:var(--space-sm);
+  padding:var(--space-md);border-bottom:var(--rule-hair) solid var(--color-rule);
+}
+.wc-head h2{
+  flex:1;font-family:var(--font-body);font-size:var(--text-md);
+  font-weight:500;letter-spacing:0;
+}
+.wc-body{padding:var(--space-md)}
+.wc-lede{
+  margin:0 0 var(--space-md);color:var(--color-ink-2);
+  font-size:var(--text-sm);line-height:1.6;
+}
+.wc-table{
+  border-top:var(--rule-hair) solid var(--color-rule);
+}
+.wc-row{
+  display:grid;grid-template-columns:88px minmax(0,1fr);
+  gap:var(--space-sm);align-items:baseline;
+  padding:var(--space-sm) 0;
+  border-bottom:var(--rule-hair) solid var(--color-rule);
+}
+.wc-k{
+  font-family:var(--font-outlier);font-size:var(--text-xs);
+  color:var(--color-muted);
+}
+.wc-v{font-size:var(--text-sm);color:var(--color-ink)}
+.wc-v code{
+  font-family:var(--font-outlier);font-size:var(--text-xs);
+  background:var(--color-paper-3);padding:1px var(--space-2xs);
+  border-radius:4px;
+}
+.wc-v small{
+  display:block;margin-top:var(--space-3xs);
+  color:var(--color-muted);font-size:var(--text-xs);
+}
+.wc-note{
+  margin:var(--space-md) 0 0;color:var(--color-muted);
+  font-size:var(--text-xs);line-height:1.5;
+}
+.wc-foot{
+  display:flex;justify-content:flex-end;gap:var(--space-xs);
+  padding:var(--space-sm) var(--space-md) var(--space-md);
+  border-top:var(--rule-hair) solid var(--color-rule);
+}
+
+/* ---------- 工作区选择器 ---------- */
+#wsPicker{
+  position:fixed;inset:0;z-index:var(--z-modal);
+  display:none;place-items:center;
+  background:var(--color-scrim);
+  padding:var(--space-md);
+}
+#wsPicker.show{display:grid}
+.wp-panel{
+  width:min(720px, 100%);max-height:min(78vh, 640px);
+  display:flex;flex-direction:column;
+  background:var(--color-paper-2);
+  border:var(--rule-hair) solid var(--color-rule-2);
+  border-radius:var(--radius-card);
+  box-shadow:var(--shadow-pop);
+  overflow:hidden;
+}
+.wp-head{
+  display:flex;align-items:center;gap:var(--space-sm);
+  padding:var(--space-md);border-bottom:var(--rule-hair) solid var(--color-rule);
+}
+.wp-head h2{
+  flex:1;font-family:var(--font-body);font-size:var(--text-md);
+  font-weight:500;letter-spacing:0;
+}
+.wp-pathbar{
+  display:flex;align-items:center;gap:var(--space-xs);
+  padding:var(--space-sm) var(--space-md);border-bottom:var(--rule-hair) solid var(--color-rule);
+}
+.wp-pathbar input{
+  flex:1;min-width:0;height:var(--control);
+  padding:0 var(--space-sm);border-radius:8px;
+  border:var(--rule-hair) solid var(--color-rule-2);
+  background:var(--color-paper);color:var(--color-ink);
+  font-family:var(--font-outlier);font-size:var(--text-xs);
+}
+.wp-hint{
+  padding:var(--space-2xs) var(--space-md);min-height:1.6em;
+  font-size:var(--text-xs);color:var(--color-muted);
+}
+.wp-hint.warn{color:var(--color-error)}
+.wp-list{
+  flex:1;overflow-y:auto;min-height:180px;
+  padding:0 var(--space-xs) var(--space-xs);
+}
+.wp-item{
+  display:flex;align-items:center;gap:var(--space-xs);
+  min-height:var(--control);padding:0 var(--space-sm);
+  border-radius:8px;cursor:pointer;color:var(--color-ink-2);
+  font-size:var(--text-sm);
+}
+.wp-item:hover{background:var(--color-paper-3);color:var(--color-ink)}
+.wp-item.sel{background:var(--color-paper-3);color:var(--color-ink);
+  box-shadow:inset 2px 0 0 var(--color-accent)}
+.wp-item .ico{flex:0 0 16px;color:var(--color-muted);font-size:var(--text-xs)}
+.wp-item .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wp-item .git{
+  font-family:var(--font-outlier);font-size:9px;
+  color:var(--color-accent);border:1px solid var(--color-rule-2);
+  padding:0 4px;border-radius:4px;flex:0 0 auto;
+}
+.wp-item.empty{color:var(--color-muted);cursor:default}
+.wp-item.empty:hover{background:transparent}
+.wp-foot{
+  border-top:var(--rule-hair) solid var(--color-rule);
+  padding:var(--space-sm) var(--space-md) var(--space-md);
+  display:flex;flex-direction:column;gap:var(--space-sm);
+}
+.wp-recent{
+  display:flex;flex-wrap:wrap;gap:var(--space-2xs);
+  font-size:var(--text-xs);color:var(--color-muted);
+}
+.wp-recent .chipbtn{
+  max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  padding:2px var(--space-xs);border-radius:6px;cursor:pointer;
+  border:var(--rule-hair) solid var(--color-rule);
+  background:transparent;color:var(--color-ink-2);
+  font-family:var(--font-outlier);font-size:var(--text-xs);
+}
+.wp-recent .chipbtn:hover{background:var(--color-paper-3);color:var(--color-ink)}
+.wp-actions{display:flex;justify-content:flex-end;gap:var(--space-xs)}
+
+/* ---------- 会话按工作区分组 ---------- */
+.sess-group{margin-bottom:var(--space-xs)}
+.sess-group-head{
+  display:flex;align-items:center;gap:var(--space-2xs);
+  padding:var(--space-2xs) var(--space-sm);
+  font-family:var(--font-outlier);font-size:var(--text-xs);
+  color:var(--color-muted);cursor:pointer;
+  border-radius:6px;
+}
+.sess-group-head:hover{color:var(--color-ink);background:var(--color-paper-3)}
+.sess-group-head .ws-name{
+  flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  direction:rtl;text-align:left;    /* 路径太长时保留尾部（更像目录） */
+}
+.sess-group-head .cnt{flex:0 0 auto;opacity:.8}
+.sess-group.current > .sess-group-head{color:var(--color-ink-2)}
+.sess-group.current > .sess-group-head .ws-name{color:var(--color-ink-2)}
+.sess-group-body{overflow:hidden}
+.sess-group.collapsed > .sess-group-body{display:none}
+
+/* ---------- 模式 / 权限 ---------- */
+.modebar{display:flex;gap:var(--space-2xs);flex:0 0 auto}
+.mode-chip{
+  display:inline-flex;align-items:center;gap:var(--space-2xs);
+  min-height:calc(var(--control) - 6px);padding:0 var(--space-xs);
+  border:var(--rule-hair) solid var(--color-rule-2);
+  border-radius:6px;background:transparent;
+  color:var(--color-ink-2);font-size:var(--text-xs);
+  font-family:var(--font-outlier);cursor:pointer;white-space:nowrap;
+  transition:background var(--dur-micro) var(--ease-out),
+             border-color var(--dur-micro) var(--ease-out),
+             color var(--dur-micro) var(--ease-out);
+}
+.mode-chip:hover{background:var(--color-paper-3);color:var(--color-ink)}
+.mode-chip[aria-expanded="true"]{border-color:var(--color-accent)}
+/* 计划模式：整条顶栏给一个"只看不改"的视觉信号，
+   避免用户以为自己已经在执行了。 */
+html[data-mode="plan"] .mode-chip:first-child{
+  border-color:var(--color-accent);color:var(--color-accent);
+  background:var(--accent-soft);
+}
+/* 只读：权限 chip 用警示色，和"可以改"明显区分 */
+html[data-permission="readonly"] #permBtn{
+  border-color:var(--color-accent-2);color:var(--color-accent-2);
+  background:var(--rose-soft);
+}
+html[data-permission="full"] #permBtn{border-color:var(--color-rule-2)}
+
+#policyMenu{
+  position:fixed;z-index:var(--z-dropdown);
+  min-width:288px;max-width:340px;
+  background:var(--color-paper-2);
+  border:var(--rule-hair) solid var(--color-rule-2);
+  border-radius:var(--radius-card);
+  box-shadow:var(--shadow-pop);
+  padding:var(--space-xs);
+  display:none;
+}
+#policyMenu.show{display:block}
+.pm-head{
+  font-size:var(--text-xs);color:var(--color-muted);
+  padding:var(--space-2xs) var(--space-xs) var(--space-xs);
+}
+.pm-item{
+  display:block;width:100%;text-align:left;
+  padding:var(--space-xs) var(--space-sm);border-radius:8px;
+  border:var(--rule-hair) solid transparent;background:transparent;
+  color:var(--color-ink);cursor:pointer;
+}
+.pm-item:hover{background:var(--color-paper-3)}
+.pm-item[aria-checked="true"]{
+  border-color:var(--color-rule-2);background:var(--color-paper-3);
+}
+.pm-item .pm-name{
+  display:flex;align-items:center;gap:var(--space-xs);
+  font-size:var(--text-sm);
+}
+.pm-item .pm-name .tick{color:var(--color-accent);opacity:0;font-size:var(--text-xs)}
+.pm-item[aria-checked="true"] .pm-name .tick{opacity:1}
+.pm-item .pm-hint{
+  display:block;margin-top:var(--space-3xs);
+  font-size:var(--text-xs);color:var(--color-muted);line-height:1.45;
+}
+.pm-foot{
+  margin-top:var(--space-2xs);padding:var(--space-xs) var(--space-sm) var(--space-2xs);
+  border-top:var(--rule-hair) solid var(--color-rule);
+  font-size:var(--text-xs);color:var(--color-muted);line-height:1.5;
+}
+
 #banner{
   display:none;margin:var(--space-sm) var(--space-md) 0;
   padding:var(--space-sm) var(--space-md);border-radius:var(--radius-card);
@@ -227,7 +487,6 @@ body{
   background:var(--color-paper-2);color:var(--color-ink-2);
   font-size:var(--text-sm);line-height:1.55;
 }
-#banner.show{display:block}
 #banner.warn{border-color:var(--color-accent);background:var(--accent-soft);
   color:var(--color-ink)}
 #banner .btn{margin-left:var(--space-xs)}
@@ -660,8 +919,24 @@ body{
   .composer-inner{padding:0 var(--space-sm)}
   #stream{padding-top:var(--space-md)}
 }
+/* 收起侧栏：**必须同时改 grid 列宽**。
+   只写 `#sidebar{display:none}` 的话，body 仍是
+   `grid-template-columns: var(--rail) minmax(0,1fr)`，
+   左侧会留下一条 272px 的空白，正文不会回填 —— 看着像布局坏了。
+   桌面端因此改的是「列宽归零」，窄屏走下面的 translateX 抽屉。 */
 @media (min-width:48.0625rem){
-  #sidebar.hidden{display:none}
+  /* 收起侧栏：**列定义必须一起改，而且只能留一列**。
+     两个坑，都实测踩过：
+       1. 只写 `#sidebar{display:none}`：body 仍是两列，左侧留 272px 空白。
+       2. 写成 `grid-template-columns: 0 minmax(0,1fr)`：侧栏 display:none
+          后不再是 grid item，#main 被排进**第一列**（宽度 0），
+          正文直接消失 —— 比坑 1 更严重。
+     所以收起时只保留一列，让 #main 自然占满。 */
+  body.rail-hidden{grid-template-columns:minmax(0,1fr)}
+  body.rail-hidden #sidebar{display:none}
+  #sidebar{
+    transition:transform var(--dur-short) var(--ease-out);
+  }
 }
 @media (prefers-reduced-motion:reduce){
   .tool-head .state.run,.thinking i{animation:none}
@@ -704,6 +979,15 @@ body{
       </svg>
     </button>
     <div id="title">新会话</div>
+    <!-- 模式与权限：两层、正交。
+         放在顶栏而不是设置页，因为它决定「这一轮怎么干活」，
+         和「去哪改配置」不是一类事 —— 用户需要随时看见当前档位。 -->
+    <div class="modebar" role="group" aria-label="模式与权限">
+      <button class="mode-chip" id="modeBtn" aria-haspopup="true"
+              aria-expanded="false" title="切换工作模式"></button>
+      <button class="mode-chip" id="permBtn" aria-haspopup="true"
+              aria-expanded="false" title="切换改动权限"></button>
+    </div>
     <div class="chip" id="wsChip">未设置</div>
     <button class="icon" id="themeToggle" title="切换主题（跟随系统、浅色、深色）" aria-label="切换主题">
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -767,6 +1051,98 @@ body{
 </main>
 
 <div id="settings-scrim"></div>
+<!-- 工作区选择器：独立弹窗。
+     原来「浏览」按钮是在设置页里展开一个内嵌列表，只能一层层点，
+     没有路径输入、没有上级、看不到盘符，选 D 盘得先手动敲路径。
+     做成弹窗（Windows 原生「选择文件夹」的形态）更符合预期。 -->
+<div id="wsPicker" role="dialog" aria-modal="true" aria-labelledby="wsPickerTitle">
+  <div class="wp-panel">
+    <div class="wp-head">
+      <h2 id="wsPickerTitle">选择工作区</h2>
+      <button class="x" id="wsClose" title="关闭（Esc）" aria-label="关闭选择器">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M5.5 5.5l13 13M18.5 5.5l-13 13" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+    <div class="wp-pathbar">
+      <button class="icon" id="wsUp" title="上一级" aria-label="上一级">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 19V5M5 12l7-7 7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <input type="text" id="wsPath" placeholder="直接输入路径，例如 D:\projects\app"
+             aria-label="路径" spellcheck="false" />
+      <button class="btn" id="wsGo">前往</button>
+    </div>
+    <div class="wp-hint" id="wsHint"></div>
+    <div class="wp-list" id="wsList" role="listbox" aria-label="目录列表"></div>
+    <div class="wp-foot">
+      <div class="wp-recent" id="wsRecent"></div>
+      <div class="wp-actions">
+        <button class="btn" id="wsCancel">取消</button>
+        <button class="btn primary" id="wsConfirm">用这个目录</button>
+      </div>
+    </div>
+  </div>
+</div>
+<!-- 首次启动向导：只在「还没配好 API key」时出现。
+     原先用户首次打开看到的是空设置页，不知道该填什么、去哪拿。
+     这个卡片把三样东西直接摆出来（base_url / model / key 去哪创建），
+     而不是让用户面对一个空表单。 -->
+<div id="welcome" role="dialog" aria-modal="true" aria-labelledby="welcomeTitle">
+  <div class="wc-panel">
+    <div class="wc-head">
+      <h2 id="welcomeTitle">先接一个模型接口</h2>
+      <button class="x" id="wcClose" title="先跳过，稍后配置" aria-label="跳过">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M5.5 5.5l13 13M18.5 5.5l-13 13" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+    <div class="wc-body">
+      <p class="wc-lede">这个 app 本身不带模型。接一个 OpenAI 兼容的接口就能开始干活。</p>
+      <div class="wc-table">
+        <div class="wc-row">
+          <span class="wc-k">base_url</span>
+          <span class="wc-v"><code>https://api.deepseek.com</code>
+            <small>DeepSeek · 国内直连最省事</small></span>
+        </div>
+        <div class="wc-row">
+          <span class="wc-k"></span>
+          <span class="wc-v"><code>https://api.openai.com/v1</code>
+            <small>OpenAI · 需要能访问外网</small></span>
+        </div>
+        <div class="wc-row">
+          <span class="wc-k"></span>
+          <span class="wc-v"><code>http://localhost:11434/v1</code>
+            <small>Ollama · 全本地，key 随便填</small></span>
+        </div>
+        <div class="wc-row">
+          <span class="wc-k">model</span>
+          <span class="wc-v"><code>deepseek-flash</code>
+            <small>或 <code>gpt-4o-mini</code> / 你本地模型的名字</small></span>
+        </div>
+        <div class="wc-row">
+          <span class="wc-k">api_key</span>
+          <span class="wc-v">在供应商控制台创建
+            <small>只存在本机 <code>%LOCALAPPDATA%\AgentDesk\settings.json</code>，不上传</small></span>
+        </div>
+      </div>
+      <p class="wc-note">填完点「测试连接」确认能用；连不上时它会告诉你具体是哪一步失败。</p>
+    </div>
+    <div class="wc-foot">
+      <button class="btn" id="wcSkip">稍后再说</button>
+      <button class="btn primary" id="wcGo">去填写</button>
+    </div>
+  </div>
+</div>
+<!-- 模式 / 权限的选择面板。共用一套，靠 data-kind 区分在给谁选。 -->
+<div id="policyMenu" role="menu" aria-labelledby="modeBtn">
+  <div class="pm-head" id="policyMenuTitle">选择</div>
+  <div class="pm-list" id="policyMenuList"></div>
+  <div class="pm-foot" id="policyMenuHint"></div>
+</div>
 <div id="settings">
   <div class="panel" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="panel-head">
@@ -1340,14 +1716,31 @@ function updateRunUI() {
 async function refreshSessions() {
   try {
     const data = await api("/api/sessions");
-    renderSessions(data.sessions || []);
+    renderSessions(data.groups, data.sessions || []);
   } catch (_) { /* 未配置时忽略 */ }
 }
 
-function renderSessions(list) {
+/* 折叠状态记在 localStorage 里：用户收起一个工作区后，
+   刷新不该又给它展开。key 用工作区路径的短哈希，避免长键名。 */
+function groupKey(ws) {
+  let h = 0;
+  for (let i = 0; i < ws.length; i += 1) {
+    h = ((h << 5) - h + ws.charCodeAt(i)) | 0;
+  }
+  return "agentdesk.group." + (h >>> 0).toString(36);
+}
+
+function renderSessions(groups, flat) {
   const box = $("sessions");
   box.innerHTML = "";
-  if (!list.length) {
+
+  // 后端可能还是旧版（只给 sessions），退化成分组里的单组。
+  const gs = groups && groups.length
+    ? groups
+    : [{ workspace: "全部", is_current: true, sessions: flat || [] }];
+
+  const total = gs.reduce((n, g) => n + (g.sessions || []).length, 0);
+  if (!total) {
     // 「还没有会话」是纯提示，不该看起来像可点的会话条目。
     const hint = el("div", "sess");
     hint.style.cursor = "default";
@@ -1355,36 +1748,90 @@ function renderSessions(list) {
     box.appendChild(hint);
     return;
   }
-  for (const s of list) {
-    const row = el("div", "sess" + (s.id === S.sessionId ? " active" : ""));
-    row.appendChild(el("span", "t", s.title || "新会话"));
-    if (s.pending) row.appendChild(el("span", "badge", "待确认"));
-    // 删除用「两次点击」确认，不用原生 confirm()：
-    // 它是阻塞式系统弹窗，和页面风格割裂，还会打断输入法。
-    const del = el("button", "del", "✕");
-    del.title = "删除会话";
-    del.onclick = async (e) => {
-      e.stopPropagation();
-      if (del.dataset.armed !== "1") {
-        del.dataset.armed = "1";
-        del.textContent = "确认?";
-        del.classList.add("danger");
-        setTimeout(() => {
-          del.dataset.armed = "";
-          del.textContent = "✕";
-          del.classList.remove("danger");
-        }, 2500);
-        return;
-      }
-      try {
-        await api("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
-        if (s.id === S.sessionId) newChat();
-        refreshSessions();
-      } catch (err) { toast(err.message); }
+
+  for (const g of gs) {
+    const sessions = g.sessions || [];
+    if (!sessions.length) continue;
+
+    const wrap = el("div", "sess-group" + (g.is_current ? " current" : ""));
+    const key = groupKey(g.workspace || "");
+    const stored = localStorage.getItem(key);
+    // 非当前工作区默认收起：当前这个才是用户此刻关心的。
+    // 但当前工作区永远默认展开（否则一进来空空如也）。
+    const collapsed = g.is_current
+      ? (stored === "1")
+      : (stored === null ? true : stored === "1");
+    if (collapsed) wrap.classList.add("collapsed");
+
+    const head = el("div", "sess-group-head");
+    const arrow = el("span", "", collapsed ? "▸" : "▾");
+    arrow.style.fontSize = "9px";
+    head.appendChild(arrow);
+    // 只显示路径的最后两段：完整路径太长，会把侧栏撑爆
+    const parts = (g.workspace || "").split(/[\\/]/).filter(Boolean);
+    // 用 filter(Boolean) 去掉空段，但**末尾的 `\` 也不会保留** ——
+    // 拼接时显式只拼最后两段，避免出现 `…\game\study\` 这种
+    // 看起来像语法错误的尾巴。
+    const short = parts.length > 2
+      ? "…" + (g.workspace.includes("/") ? "/" : "\\") + parts.slice(-2).join("\\")
+      : (g.workspace || "");
+    const nm = el("span", "ws-name", short);
+    nm.title = g.workspace || "";
+    head.appendChild(nm);
+    head.appendChild(el("span", "cnt", String(sessions.length)));
+    head.onclick = () => {
+      const now = !wrap.classList.contains("collapsed");
+      wrap.classList.toggle("collapsed", now);
+      arrow.textContent = now ? "▸" : "▾";
+      localStorage.setItem(key, now ? "1" : "0");
     };
-    row.appendChild(del);
-    row.onclick = () => openSession(s.id);
-    box.appendChild(row);
+    wrap.appendChild(head);
+
+    const body = el("div", "sess-group-body");
+    for (const s of sessions) {
+      const row = el("div", "sess" + (s.id === S.sessionId ? " active" : ""));
+      row.appendChild(el("span", "t", s.title || "新会话"));
+      if (s.pending) row.appendChild(el("span", "badge", "待确认"));
+      // 删除用「两次点击」确认，不用原生 confirm()：
+      // 它是阻塞式系统弹窗，和页面风格割裂，还会打断输入法。
+      const del = el("button", "del", "✕");
+      del.title = "删除会话";
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        if (del.dataset.armed !== "1") {
+          del.dataset.armed = "1";
+          del.textContent = "确认?";
+          del.classList.add("danger");
+          setTimeout(() => {
+            del.dataset.armed = "";
+            del.textContent = "✕";
+            del.classList.remove("danger");
+          }, 2500);
+          return;
+        }
+        try {
+          await api("/api/sessions/" + encodeURIComponent(s.id),
+                    { method: "DELETE" });
+          if (s.id === S.sessionId) newChat();
+          refreshSessions();
+        } catch (err) { toast(err.message); }
+      };
+      // 非当前工作区的会话只读展示：点开没意义（不同库、不同 agent），
+      // 明确告诉用户怎么切过去，而不是点了没反应。
+      if (!g.is_current) {
+        del.remove();
+        row.title = "属于另一个工作区：" + g.workspace;
+        row.onclick = () => toast(
+          "这个会话属于 " + g.workspace
+          + "，切到那个工作区后才能打开。");
+      } else {
+        row.appendChild(del);
+        row.onclick = () => openSession(s.id);
+      }
+      body.appendChild(row);
+    }
+    wrap.appendChild(body);
+    box.appendChild(wrap);
   }
 }
 
@@ -1468,6 +1915,7 @@ function fillSettings(s) {
   $("wsChip").textContent = s.workspace || "未设置";
   $("wsChip").title = s.workspace || "";
   $("modelTag").textContent = s.model || "";
+  renderPolicy(s.policy);
   // 就绪状态体现在左侧竖标上（旧版是一个 status dot，重设计后去掉圆点装饰）
   const brand = document.querySelector(".brand");
   if (brand) brand.classList.toggle("off", !s.runtime_ready);
@@ -1486,6 +1934,9 @@ function fillSettings(s) {
     $("banner").className = "";
     $("banner").innerHTML = "";
   }
+
+  // 首次启动：没配 key 就弹引导（只自动弹一次，见 maybeShowWelcome）
+  maybeShowWelcome(s);
 }
 
 async function loadSettings() {
@@ -1499,6 +1950,9 @@ async function loadSettings() {
 }
 
 function openSettings() {
+  // 关掉可能开着的另一个面板：两个弹窗叠着会互相遮住按钮。
+  closeWsPicker();
+  closePolicyMenu();
   $("settings").classList.add("show");
   $("settings-scrim").classList.add("show");
   $("settingsMsg").textContent = "";
@@ -1586,7 +2040,155 @@ async function testConnection() {
   }
 }
 
-/* 目录浏览 */
+/* ---------------- 首次启动向导 ---------------- */
+
+/* 只在「确实还没有 key」时出现，且**同一次会话只自动弹一次**：
+   用户点了「稍后再说」就不该每次刷新都拦他。 */
+function maybeShowWelcome(s) {
+  const box = $("welcome");
+  if (!box) return;
+  const noKey = !s.has_api_key;
+  const skipped = sessionStorage.getItem("agentdesk.welcome.skipped") === "1";
+  if (noKey && !skipped) {
+    box.classList.add("show");
+    $("settings-scrim").classList.add("show");
+    return;
+  }
+  // 已经有 key 了：如果向导还开着，关掉它
+  if (!noKey && box.classList.contains("show")) closeWelcome();
+}
+
+function closeWelcome(markSkipped) {
+  $("welcome").classList.remove("show");
+  $("settings-scrim").classList.remove("show");
+  if (markSkipped) sessionStorage.setItem("agentdesk.welcome.skipped", "1");
+}
+
+$("wcClose").onclick = () => closeWelcome(true);
+$("wcSkip").onclick = () => closeWelcome(true);
+$("wcGo").onclick = () => {
+  closeWelcome(true);
+  openSettings();
+  // 光标直接落到 base_url，省一次点击
+  setTimeout(() => { try { $("fBaseUrl").focus(); } catch (_) {} }, 120);
+};
+
+/* ---------------- 工作区选择器 ---------------- */
+let wsPickState = { path: "", writable: false, selected: "" };
+
+function openWsPicker(startPath) {
+  $("wsPicker").classList.add("show");
+  $("settings-scrim").classList.add("show");
+  $("wsHint").textContent = "";
+  $("wsHint").className = "wp-hint";
+  // 已有值就停在那儿；第一次打开则从「最近」或用户目录开始
+  const begin = startPath || (S.settings && S.settings.workspace) || "";
+  loadWsDir(begin);
+  // Esc 关闭由全局 keydown 处理
+}
+
+function closeWsPicker() {
+  $("wsPicker").classList.remove("show");
+  $("settings-scrim").classList.remove("show");
+}
+
+async function loadWsDir(path) {
+  try {
+    const d = await api("/api/fs/dirs?path=" + encodeURIComponent(path || ""));
+    wsPickState.path = d.path || "";
+    wsPickState.writable = !!d.writable;
+    $("wsPath").value = d.path || "";
+    renderWsList(d);
+
+    // 可写性提示：选到只读目录时当场说，不要等保存才报错
+    if (d.path && !d.writable) {
+      $("wsHint").textContent =
+        "这个目录不可写。agent 的改动和 .agent_data 都会失败，建议换一个。";
+      $("wsHint").className = "wp-hint warn";
+    } else if (d.path) {
+      $("wsHint").textContent = d.is_git
+        ? "这是一个 git 仓库 —— 适合作为工作区（改错能用 git 回退）。"
+        : "可以选用这个目录。";
+      $("wsHint").className = "wp-hint";
+    } else {
+      $("wsHint").textContent = "选一个盘符或最近用过的目录开始。";
+      $("wsHint").className = "wp-hint";
+    }
+  } catch (err) {
+    // 路径不存在/无权限：明确显示，不要静默
+    $("wsHint").textContent = err.message;
+    $("wsHint").className = "wp-hint warn";
+  }
+}
+
+function renderWsList(d) {
+  const list = $("wsList");
+  list.innerHTML = "";
+
+  if (d.roots) {
+    for (const r of d.dirs) {
+      const row = el("div", "wp-item");
+      row.appendChild(el("span", "ico", "▣"));
+      row.appendChild(el("span", "nm", r.name));
+      row.onclick = () => loadWsDir(r.path);
+      list.appendChild(row);
+    }
+    renderWsRecent();
+    return;
+  }
+
+  // 上级
+  const up = el("div", "wp-item");
+  up.appendChild(el("span", "ico", "↩"));
+  up.appendChild(el("span", "nm", "上一级：" + (d.parent || "")));
+  up.onclick = () => loadWsDir(d.parent);
+  list.appendChild(up);
+
+  if (!d.dirs.length) {
+    const empty = el("div", "wp-item empty");
+    empty.appendChild(el("span", "nm", "（这个目录下没有子目录）"));
+    list.appendChild(empty);
+  }
+
+  for (const sub of d.dirs.slice(0, 500)) {
+    const row = el("div", "wp-item");
+    row.appendChild(el("span", "ico", "▸"));
+    row.appendChild(el("span", "nm", sub.name));
+    if (sub.is_git) row.appendChild(el("span", "git", "git"));
+    // 单击 = 进入；这里不做双击选中，避免和「进入」冲突。
+    // 选中由下方「用这个目录」确认（它指的是当前所在目录）。
+    row.onclick = () => loadWsDir(sub.path);
+    list.appendChild(row);
+  }
+  renderWsRecent();
+}
+
+function renderWsRecent() {
+  const box = $("wsRecent");
+  box.innerHTML = "";
+  const recent = (S.settings && S.settings.recent_workspaces) || [];
+  if (!recent.length) return;
+  const label = el("span", "", "最近：");
+  box.appendChild(label);
+  for (const p of recent) {
+    const b = el("button", "chipbtn", p);
+    b.type = "button";
+    b.title = p;
+    b.onclick = () => loadWsDir(p);
+    box.appendChild(b);
+  }
+}
+
+function confirmWsPicker() {
+  const path = wsPickState.path;
+  if (!path) { toast("请先选一个目录"); return; }
+  $("fWorkspace").value = path;
+  closeWsPicker();
+  $("settingsMsg").textContent = "已选择：" + path + "（记得保存设置）";
+  $("settingsMsg").className = "msg ok";
+}
+
+/* 旧的设置页内嵌列表保留为「快速跳到某层」，但主入口换成弹窗。 */
 let dirState = null;
 async function browse(path) {
   try {
@@ -1594,9 +2196,11 @@ async function browse(path) {
     dirState = d;
     const list = $("dirList");
     list.innerHTML = "";
-    const up = el("div", "up", "↩ 上一级：" + d.parent);
-    up.onclick = () => browse(d.parent);
-    list.appendChild(up);
+    if (!d.roots) {
+      const up = el("div", "up", "↩ 上一级：" + d.parent);
+      up.onclick = () => browse(d.parent);
+      list.appendChild(up);
+    }
     const home = el("div", "up", "→ 用户目录");
     home.onclick = () => browse(d.home);
     list.appendChild(home);
@@ -1605,17 +2209,140 @@ async function browse(path) {
       row.onclick = () => browse(sub.path);
       list.appendChild(row);
     }
-    $("fWorkspace").value = d.path;
+    if (d.path) $("fWorkspace").value = d.path;
     list.classList.add("show");
   } catch (err) { toast(err.message); }
 }
+
+/* ---------------- 模式与权限 ---------------- */
+
+/* 档位文案全部来自后端 policy.describe()，前端不抄中文 ——
+   否则「只读」在这里叫 A、在那里叫 B，用户会以为是两件事。 */
+let POLICY = null;
+let policyMenuKind = "";   // "mode" | "permission"
+
+function renderPolicy(p) {
+  if (!p) return;
+  POLICY = p;
+  // 用 <html> 上的属性驱动 CSS，顶栏配色跟随档位
+  document.documentElement.setAttribute("data-mode", p.mode);
+  document.documentElement.setAttribute("data-permission", p.permission);
+
+  $("modeBtn").textContent = p.mode_label;
+  $("modeBtn").title = p.mode_hint;
+  $("permBtn").textContent = p.permission_label;
+  $("permBtn").title = p.permission_hint;
+
+  // 只读 / 计划模式要让「现在不能改」这件事一眼可见，
+  // 但不要弹 toast 唠叨 —— 顶栏配色 + 按钮标题已经够了。
+}
+
+function openPolicyMenu(kind, anchor) {
+  if (!$("policyMenu")) return;
+  policyMenuKind = kind;
+  const menu = $("policyMenu");
+  const title = kind === "mode" ? "工作模式" : "改动权限";
+  $("policyMenuTitle").textContent = title;
+  const items = kind === "mode" ? (POLICY.modes || [])
+                                : (POLICY.permissions || []);
+  const current = kind === "mode" ? POLICY.mode : POLICY.permission;
+
+  const list = $("policyMenuList");
+  list.innerHTML = "";
+  for (const it of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pm-item";
+    btn.setAttribute("role", "menuitemradio");
+    btn.setAttribute("aria-checked", it.value === current ? "true" : "false");
+    const name = document.createElement("span");
+    name.className = "pm-name";
+    const tick = document.createElement("span");
+    tick.className = "tick";
+    tick.textContent = "✓";
+    name.appendChild(tick);
+    name.appendChild(document.createTextNode(it.label));
+    btn.appendChild(name);
+    const hint = document.createElement("span");
+    hint.className = "pm-hint";
+    hint.textContent = it.hint || "";
+    btn.appendChild(hint);
+    btn.onclick = () => applyPolicy({
+      mode: kind === "mode" ? it.value : POLICY.mode,
+      permission: kind === "permission" ? it.value : POLICY.permission,
+    });
+    list.appendChild(btn);
+  }
+  $("policyMenuHint").textContent = kind === "mode"
+    ? "计划模式只读，先给方案；执行模式才动手。"
+    : "服务端会按这一档拦截工具调用，不只是界面显示。";
+
+  // 定位到触发按钮下方（fixed 定位，用 getBoundingClientRect）
+  const rect = anchor.getBoundingClientRect();
+  menu.classList.add("show");
+  const mw = menu.offsetWidth;
+  const left = Math.min(rect.left, window.innerWidth - mw - 12);
+  menu.style.left = Math.max(12, left) + "px";
+  menu.style.top = (rect.bottom + 8) + "px";
+  anchor.setAttribute("aria-expanded", "true");
+}
+
+function closePolicyMenu() {
+  $("policyMenu").classList.remove("show");
+  $("modeBtn").setAttribute("aria-expanded", "false");
+  $("permBtn").setAttribute("aria-expanded", "false");
+  policyMenuKind = "";
+}
+
+async function applyPolicy(next) {
+  closePolicyMenu();
+  if (S.running) { toast("正在运行，先停止再切换"); return; }
+  try {
+    const res = await api("/api/policy", {
+      method: "POST", body: JSON.stringify(next),
+    });
+    if (res.policy) renderPolicy(res.policy);
+    const label = res.policy
+      ? `${res.policy.mode_label} · ${res.policy.permission_label}`
+      : "";
+    toast("已切换：" + label);
+    // 切档后重新拉一次设置：工具清单的 needs_approval 会变，
+    // 如果前端还拿着旧的，审批卡片提示会和实际行为不一致。
+    await loadSettings();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+$("modeBtn").onclick = (e) => {
+  e.stopPropagation();
+  if (policyMenuKind === "mode") { closePolicyMenu(); return; }
+  closePolicyMenu();
+  openPolicyMenu("mode", e.currentTarget);
+};
+$("permBtn").onclick = (e) => {
+  e.stopPropagation();
+  if (policyMenuKind === "permission") { closePolicyMenu(); return; }
+  closePolicyMenu();
+  openPolicyMenu("permission", e.currentTarget);
+};
+document.addEventListener("click", (e) => {
+  if (!policyMenuKind) return;
+  if ($("policyMenu").contains(e.target)) return;
+  if (e.target.closest("#modeBtn,#permBtn")) return;
+  closePolicyMenu();
+});
+window.addEventListener("resize", closePolicyMenu);
 
 /* ---------------- 事件绑定 ---------------- */
 $("newChat").onclick = newChat;
 $("send").onclick = send;
 
-// 空状态里的示例卡片：点一下就填进输入框并发送
-document.querySelectorAll("#empty .c").forEach((card) => {
+// 空状态里的示例卡片：点一下就填进输入框并发送。
+// 选择器必须和 HTML 里的 class 一致 —— 这里曾经写成 `#empty .c`，
+// 而卡片的实际 class 是 `.start`，于是 querySelectorAll 匹配 0 个元素，
+// 三张卡「看起来能点、点了没反应」，且控制台不报任何错。
+document.querySelectorAll("#empty .start").forEach((card) => {
   card.onclick = () => {
     const prompt = card.getAttribute("data-prompt") || "";
     if (!prompt) return;
@@ -1624,7 +2351,25 @@ document.querySelectorAll("#empty .c").forEach((card) => {
     send();
   };
 });
-$("toggleSide").onclick = () => $("sidebar").classList.toggle("hidden");
+/* 收起状态记在 <html data-rail> 上，而不是只给 #sidebar 加 class：
+   宽屏要改 grid 列宽（body），窄屏要平移抽屉（#sidebar）。
+   一个状态两个消费者，写两处 class 迟早会不同步。
+   另外 **必须持久化**：刷新后侧栏突然弹回来，是最烦人的那种小毛病。 */
+function applyRail(hidden) {
+  document.body.classList.toggle("rail-hidden", hidden);
+  $("sidebar").classList.toggle("hidden", hidden);
+  document.documentElement.setAttribute("data-rail", hidden ? "hidden" : "shown");
+  localStorage.setItem("agentdesk.rail", hidden ? "hidden" : "shown");
+  const btn = $("toggleSide");
+  if (btn) {
+    btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+    btn.title = hidden ? "展开侧栏" : "收起侧栏";
+  }
+}
+$("toggleSide").onclick = () => {
+  applyRail(!document.body.classList.contains("rail-hidden"));
+};
+applyRail(localStorage.getItem("agentdesk.rail") === "hidden");
 $("openSettings").onclick = openSettings;
 $("openSettings2").onclick = openSettings;
 
@@ -1651,10 +2396,30 @@ $("themeToggle").onclick = () => {
 };
 $("closeSettings").onclick = closeSettings;
 $("cancelSettings").onclick = closeSettings;
-$("settings-scrim").onclick = closeSettings;
+// 遮罩可能被三个面板共用（设置 / 工作区选择器 / 首次向导），
+// 按"最上层那个"的优先级关闭。
+$("settings-scrim").onclick = () => {
+  if ($("welcome").classList.contains("show")) closeWelcome(true);
+  else if ($("wsPicker").classList.contains("show")) closeWsPicker();
+  else closeSettings();
+};
 $("saveSettings").onclick = saveSettings;
 $("btnTest").onclick = testConnection;
-$("btnBrowse").onclick = () => browse($("fWorkspace").value.trim() || "");
+// 「浏览」改为打开独立的选择器弹窗（Windows 选文件夹的常见形态），
+// 而不是在设置页里展开一个只能逐层点的内嵌列表。
+$("btnBrowse").onclick = () => openWsPicker($("fWorkspace").value.trim() || "");
+$("wsClose").onclick = closeWsPicker;
+$("wsCancel").onclick = closeWsPicker;
+$("wsConfirm").onclick = confirmWsPicker;
+$("wsUp").onclick = () => {
+  if (wsPickState.path) loadWsDir(wsPickState.path.replace(/[\\/][^\\/]*$/, "")
+                                  || wsPickState.path);
+};
+$("wsGo").onclick = () => loadWsDir($("wsPath").value.trim());
+$("wsPath").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); loadWsDir($("wsPath").value.trim()); }
+});
+// 选目录时不要让输入法/Enter 穿透到对话输入框
 $("modelList").onchange = () => { $("fModel").value = $("modelList").value; };
 
 const input = $("input");
@@ -1666,7 +2431,10 @@ input.addEventListener("keydown", (e) => {
   }
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && $("settings").classList.contains("show")) closeSettings();
+  if (e.key === "Escape" && $("welcome").classList.contains("show")) closeWelcome(true);
+  else if (e.key === "Escape" && $("wsPicker").classList.contains("show")) closeWsPicker();
+  else if (e.key === "Escape" && $("settings").classList.contains("show")) closeSettings();
+  if (e.key === "Escape" && policyMenuKind) closePolicyMenu();
   if ((e.ctrlKey || e.metaKey) && e.key === "n") { e.preventDefault(); newChat(); }
 });
 
