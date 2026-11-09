@@ -96,6 +96,7 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 | 破坏性验证的副本放 `.sandbox` | 评估开头的 `clean_sandbox()` 会把副本连索引一起删。副本放系统临时目录 |
 | 复制 `code_index.db` 到副本 | 库里是绝对路径，复制后全指向旧仓库，top1 从 85% 掉到 25%。必须在副本里重建索引 |
 | 用 `-NoNewline` 写 UTF-8 源码 | PowerShell 会带 BOM，Python 报 `invalid non-printable character U+FEFF`。用 `[System.Text.UTF8Encoding]::new($false)` |
+| **junction 指向真实目录时被递归删** | 实测事故：建 worktree 后 `mklink /J $wt\venv <真实venv>`，再用 `git worktree remove --force` 清理，**真实的 `venv/` 被清空成 0 个文件**。<br>删除任何目录前，先检查内部有没有指向外部的 junction/symlink，有就先 `unlink` 解链（参考 `evals/support/tmpdirs.py` 的 `clean_sandbox`：只解链、不跟随） |
 
 ## 模式与权限（改这部分前先读）
 
