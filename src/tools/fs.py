@@ -155,6 +155,72 @@ BINARY_SUFFIXES = {
     ".db", ".sqlite", ".woff", ".woff2", ".ttf", ".onnx",
 }
 
+# 内容嗅探：不认识扩展名时，读前若干字节判断是否像二进制。
+# 为什么需要它 —— 任务卡要求「read_file 二进制文件应明确报错，
+# 不返回乱码」，而扩展名白名单只能挡住已知类型：
+# 实测 `.bin`、无扩展名的数据文件会被当文本读，返回一串控制字符，
+# 模型看到的是乱码而没有任何提示，可能据此做出错误判断。
+_BINARY_SNIFF_BYTES = 4096
+
+
+def _looks_binary(real_path: str) -> bool:
+    """按前 4KB 内容猜测是不是二进制。
+
+    判定**保守地偏向"这是文本"**，因为误判的后果不对称：
+    - 把二进制当文本 → 模型读到乱码，会基于乱码做判断（有害）
+    - 把文本当二进制 → 只是提示「我不读它」，模型可以改用 shell 或
+      指定 offset（可恢复）
+    所以边界条件都选"倾向于文本"，只拒绝明确像二进制的。
+
+    判据（按可靠性排序）：
+      1. 含 NUL 字节 → 二进制（文本文件不会有裸 NUL）
+      2. 控制字符占比 > 30% → 二进制（正常文本远低于此）
+      3. 既无法 UTF-8 解码、也无法当作单字节编码"像文本"地解释 → 二进制
+    """
+    try:
+        with open(real_path, "rb") as f:
+            head = f.read(_BINARY_SNIFF_BYTES)
+    except OSError:
+        return False
+    if not head:
+        return False
+
+    # 1. NUL 字节是铁证
+    if b"\x00" in head:
+        return True
+
+    # 2. 控制字符占比（除 tab / LF / CR / FF）
+    # 阈值 30% 而不是 10%：某些二进制（如压缩流）控制字符比例可能不高，
+    # 但真正会让模型困惑的是"大量"控制字符。10% 会误伤带 escape 的文本。
+    control = sum(
+        1 for b in head
+        if b < 0x20 and b not in (0x09, 0x0A, 0x0D, 0x0C)
+    )
+    if control / len(head) > 0.30:
+        return True
+
+    # 3. 能按 UTF-8 解出来就是文本
+    try:
+        head.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        # 末尾可能被截断，去掉尾部再试
+        try:
+            head[:-4].decode("utf-8")
+            return False
+        except UnicodeDecodeError:
+            pass
+
+    # 4. 非 UTF-8：看是否像某种单字节编码的文本。
+    #    判据 —— 可打印字节（含 0x20-0x7E 与 0x80-0xFF）占比很高，
+    #    且不含 0x00-0x08 之类。Latin-1 / GBK 文本都能通过这一关，
+    #    而随机二进制不会。
+    printable = sum(
+        1 for b in head
+        if 0x20 <= b <= 0x7E or b >= 0x80 or b in (0x09, 0x0A, 0x0D)
+    )
+    return printable / len(head) < 0.90
+
 
 class PathError(Exception):
     """路径不合法（越界 / 受保护 / 符号链接）。"""
@@ -262,10 +328,32 @@ class FileTools:
             return (f"[二进制文件，不读取内容] {_rel(real)}，"
                     f"{size:,} 字节")
 
-        if os.path.getsize(real) > MAX_READ_CHARS:
-            return (f"[文件过大] {_rel(real)} 超过 "
-                    f"{MAX_READ_CHARS:,} 字符，请用 offset/limit 分段读取，"
-                    f"或用 search_files 定位。")
+        # 扩展名不认识时按内容嗅探：已知类型之外也可能有二进制，
+        # 直接读会给模型一串控制字符（实测 .bin 会这样）。
+        if _looks_binary(real):
+            size = os.path.getsize(real)
+            return (f"[二进制文件，不读取内容] {_rel(real)}，"
+                    f"{size:,} 字节（按文件内容判定，扩展名未识别为文本）")
+
+        # **上限语义是「字符」，但这里只能先按字节粗筛。**
+        #
+        # 常量名是 MAX_READ_CHARS，卡里也要求「199KB 文件应能读」——
+        # 而 199KB 精确等于 203,776 **字节**（ASCII），已超过 200,000。
+        # 原来直接拿 getsize（字节）和字符上限比，于是 199KB 的纯文本
+        # 被误判为超限（实测复现）。中文更严重：199KB 的 GBK/UTF-8
+        # 中文字只有约 100K 字符，却按 305,664 字节拒绝。
+        #
+        # 所以这里分两步：
+        #   1. 字节数远超上限（> 4 倍）→ 必然是超大文件，直接拒绝，
+        #      不必读进内存（1MB/100MB 的情况要快，不能先读再说）
+        #   2. 否则读进来，用**实际字符数**判定 —— 这才是常量的语义
+        # 4 倍这个系数覆盖了 UTF-8 最坏情况（1 字符最多 3 字节，
+        # 加宽字符 4 字节），不会放过真正超限的文件。
+        size_bytes = os.path.getsize(real)
+        if size_bytes > MAX_READ_CHARS * 4:
+            return (f"[文件过大] {_rel(real)} 约 {size_bytes:,} 字节，"
+                    f"远超 {MAX_READ_CHARS:,} 字符上限，请用 offset/limit "
+                    f"分段读取，或用 search_files 定位。")
 
         offset = max(1, int(offset or 1))
         limit = max(1, min(int(limit or DEFAULT_READ_LIMIT),
@@ -277,9 +365,16 @@ class FileTools:
         except OSError as exc:
             raise PathError(f"读取失败：{exc}") from exc
 
+        # 按字符数判定（常量叫 MAX_READ_CHARS，就该用字符数）
+        total_chars = sum(len(ln) for ln in lines)
+        if total_chars > MAX_READ_CHARS:
+            return (f"[文件过大] {_rel(real)} 共 {total_chars:,} 字符，"
+                    f"超过 {MAX_READ_CHARS:,} 字符上限，请用 offset/limit "
+                    f"分段读取，或用 search_files 定位。")
+
         total = len(lines)
         # 记录「已读」，供 patch_file 检查
-        self._read_files[real] = (os.path.getsize(real),
+        self._read_files[real] = (size_bytes,
                                   os.path.getmtime(real))
 
         if total == 0:

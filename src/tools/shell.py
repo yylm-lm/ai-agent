@@ -227,42 +227,71 @@ class ShellTools:
                 f"如需更长时间，请传更大的 timeout（上限 {MAX_TIMEOUT}s）。"
             ) from None
 
-        out = _truncate(stdout or "")
-        err = _truncate(stderr or "")
+        # **截断预算按「整体」算，不是每条流各 8000。**
+        # 原来 stdout / stderr 各自 _truncate 一次，两条流各写满时
+        # 合起来会有 16,000+ 字符 —— 既超过计划中的输出预算，
+        # 也让「单条工具输出 655 tokens」这个前提失效（上下文里
+        # 一条命令就能吃掉一大块窗口）。这里先拼装再统一收口。
+        out = (stdout or "").rstrip()
+        err = (stderr or "").rstrip()
 
         parts = [f"[退出码 {returncode}]"]
         if mode == "readonly":
             parts[0] += "（只读命令）"
         parts.append(f"[cwd] {os.path.relpath(workdir, self.workspace) or '.'}")
-        if out.strip():
-            parts.append(f"[stdout]\n{out.rstrip()}")
-        if err.strip():
-            parts.append(f"[stderr]\n{err.rstrip()}")
-        if not out.strip() and not err.strip():
+        if out:
+            parts.append(f"[stdout]\n{out}")
+        if err:
+            parts.append(f"[stderr]\n{err}")
+        if not out and not err:
             parts.append("[无输出]")
-        return "\n".join(parts)
+        return _truncate("\n".join(parts))
 
     @staticmethod
-    def _kill_tree(proc: subprocess.Popen) -> None:
-        """终止整棵进程树。
+    def _kill_tree(proc: subprocess.Popen) -> bool:
+        """终止整棵进程树，返回是否**确认**已终止。
 
         Windows 用 taskkill /T /F；POSIX 用 killpg。
         只 kill 父进程不够 —— `bash -c "sleep 5"` 的 sleep 会变成孤儿继续跑。
+
+        **为什么必须检查返回值（实测踩过）**：
+        `subprocess.run(["taskkill", ...])` 在 taskkill 失败时**不抛异常**，
+        它只是返回非零 returncode。原来的写法是
+        `try: subprocess.run(...) except Exception: proc.kill()`，
+        于是 `except` 分支永远轮不到执行 —— taskkill 被拒绝（Access denied）
+        时既没杀掉进程，也没走 fallback，随后 `communicate(timeout=5)`
+        一直等到命令**自然结束**。实测 `sleep 5` 在 timeout=1 下耗时
+        5.56~6.07 秒，10 次全中，一次都没真正终止。
+
+        所以这里改判 returncode，失败时必须落到 `proc.kill()`。
         """
         if os.name == "nt":
             try:
-                subprocess.run(
+                result = subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     capture_output=True, timeout=10,
                 )
+                if result.returncode == 0:
+                    return True
             except Exception:
+                pass
+            # taskkill 失败（权限不足 / 进程已退出 / 无此命令）时的兜底
+            try:
                 proc.kill()
+            except Exception:
+                return False
+            return True
         else:
             try:
                 import signal
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                return True
             except Exception:
-                proc.kill()
+                try:
+                    proc.kill()
+                except Exception:
+                    return False
+                return True
 
     @staticmethod
     def _pick_shell():
