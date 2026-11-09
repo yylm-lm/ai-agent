@@ -71,6 +71,11 @@ from suites.compression_quality import eval_compression_quality
 from suites.hot_window import eval_hot_window
 from suites.injection import eval_injection
 from suites.portability import eval_portability
+from suites.policy import eval_policy
+from suites.limits import eval_limits
+from suites.error_paths import eval_error_paths
+from suites.long_conversation import eval_long_conversation
+from suites.settings_compat import eval_settings_compat
 from suites.prune import eval_prune
 from suites.recall import eval_recall
 from suites.retrieval import eval_retrieval
@@ -139,7 +144,60 @@ def _report_root_junk(r: Results, before: set[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 耗时监控（B3）
+#
+# 为什么要监控：全量评估是本机唯一反馈回路，一旦有人引入慢路径
+# （例如每个用例都重新加载模型 / 建索引），跑一次从 40 秒变成 3 分钟，
+# 没有人会立刻察觉，但那意味着日常开发节奏被拖垮。
+#
+# **软告警而不是硬失败**：CI 机器性能不可控（冷缓存要下 91MB 模型），
+# 硬失败会误伤无关改动。这里只打印提示，不影响退出码。
+# ---------------------------------------------------------------------------
+
+SLOW_SECONDS = 90.0          # 超过就提示（字面量，不要改成变量比较）
+_SLOW_OVERRIDE_ENV = "AGENT_EVAL_SLOW_SECONDS"
+
+
+def _slow_threshold() -> float:
+    """取阈值。允许用环境变量临时调小，用于**验证告警本身会触发**。
+
+    这条是 B3 卡的硬性要求：不能只写「≥90 秒会警告」而不验证它真的会警告。
+    测试时设 `AGENT_EVAL_SLOW_SECONDS=0.1` 跑一遍，确认警告出现。
+    """
+    import os
+
+    raw = os.environ.get(_SLOW_OVERRIDE_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return SLOW_SECONDS
+
+
+def _report_elapsed(elapsed: float) -> None:
+    """打印总耗时；超阈值时加一行软告警（不改变退出码）。"""
+    import time
+
+    limit = _slow_threshold()
+    print()
+    print(f"总耗时：{elapsed:.1f} 秒")
+    if elapsed >= limit:
+        print(
+            _c(f"[慢] 本次评估耗时 {elapsed:.1f} 秒，超过 {limit:.0f} 秒。", RED)
+        )
+        print("     这不是失败，但值得查一下：是不是每次运行都重新加载了模型，")
+        print("     或者某个用例在跑真实网络请求。CI 上会更慢。")
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
+    import time
+
+    started_at = time.perf_counter()
+
     print("=" * 68)
     print("Agent MVP 评估集")
     print("=" * 68)
@@ -179,6 +237,11 @@ def main() -> int:
     eval_portability(r)
     eval_code_retrieval(r)
     eval_concurrency(r)
+    eval_policy(r)
+    eval_limits(r)
+    eval_error_paths(r)
+    eval_long_conversation(r)
+    eval_settings_compat(r)
 
     # 冻结阈值守卫：**必须放在最后一批逻辑套件之前**，
     # 因为它检查的是「别人有没有为了让测试通过而降低标准」。
@@ -218,6 +281,8 @@ def main() -> int:
     print("=" * 68)
     passed = sum(1 for _, ok, _ in r.suites if ok)
     total = len(r.suites)
+    elapsed = time.perf_counter() - started_at
+    _report_elapsed(elapsed)
     if r.failures:
         print(_c(f"未通过：{total - passed}/{total} 个套件，{len(r.failures)} 条样本失败", RED))
         print()
