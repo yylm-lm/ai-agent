@@ -22,7 +22,7 @@ def eval_code_retrieval(r: Results) -> None:
     （回退既有 git_restore 也有 cmd_rollback），
     用函数名判定等于测「我有没有猜中某一个实现」。
     """
-    print("\n[17/19] 代码检索")
+    print("\n[17/24] 代码检索")
 
     import tempfile
 

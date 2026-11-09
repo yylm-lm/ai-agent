@@ -16,7 +16,7 @@ def eval_chunking(r: Results) -> None:
     其中 28% 是「## 3. 定位对象」这类单独无意义的标题。
     改按结构切后降到 6 块，每块自带上下文。
     """
-    print("\n[7/19] 分块与高亮")
+    print("\n[7/24] 分块与高亮")
 
     from chunking import (
         CONTEXT_PREFIX, MAX_CHILD_TOKENS, _highlight, build_turn,

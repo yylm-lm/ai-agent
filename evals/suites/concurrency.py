@@ -351,7 +351,7 @@ def stress_code_index(r: Results) -> None:
 # ---------------------------------------------------------------------------
 def eval_concurrency(r: Results) -> None:
     """并发压测总入口（供 run_evals 调用）。"""
-    print(f"\n[19/19] 并发压测（{THREADS} 线程 × {OPS_PER_THREAD} 操作）")
+    print(f"\n[19/24] 并发压测（{THREADS} 线程 × {OPS_PER_THREAD} 操作）")
 
     print("\n  --- MemoryStore ---")
     stress_memory(r)

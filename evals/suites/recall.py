@@ -13,7 +13,7 @@ from data.cases import RECALL_CASES, RECALL_KNOWN_LIMITS
 def eval_recall(r: Results) -> None:
     from context_manager import ContextManager
 
-    print("\n[1/19] 召回（记忆该不该注入）")
+    print("\n[1/24] 召回（记忆该不该注入）")
 
     cm = ContextManager()
 

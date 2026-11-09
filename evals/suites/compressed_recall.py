@@ -18,7 +18,7 @@ def eval_compressed_recall(r: Results) -> None:
     压缩只影响**热窗口**，不改 Checkpoint，原文仍在冷存储里。
     这条链路必须成立，否则「压缩」就等于「永久失明」。
     """
-    print("\n[9/19] 压缩后仍可检索")
+    print("\n[9/24] 压缩后仍可检索")
 
     import tempfile
 

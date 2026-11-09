@@ -16,7 +16,7 @@ def eval_rolling_cursor(r: Results) -> None:
     就触发一次，此时把 cursor 推到末尾；下一轮工具结果已到，
     却从 cursor 之后开始扫，整条工具结果被跳过 —— 决策全部丢失。
     """
-    print("\n[12/19] cursor 推进时机")
+    print("\n[12/24] cursor 推进时机")
 
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 

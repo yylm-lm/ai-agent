@@ -23,7 +23,7 @@ def eval_agent_runtime(r: Results) -> None:
       4. 项目说明（AGENTS.md）被加载进 system prompt
       5. 写操作需确认，读操作不拦
     """
-    print("\n[14/19] 运行时健壮性")
+    print("\n[14/24] 运行时健壮性")
 
     import agent_mvp
     from context_manager import (

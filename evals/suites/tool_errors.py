@@ -12,7 +12,7 @@ from support.results import Results
 from data.cases import TOOL_ERROR_CASES
 
 def eval_tool_errors(r: Results) -> None:
-    print("\n[3/19] 工具错误（可自愈 vs 必须响）")
+    print("\n[3/24] 工具错误（可自愈 vs 必须响）")
 
     from agent_mvp import RECOVERABLE_TOOL_ERRORS, on_tool_error
 

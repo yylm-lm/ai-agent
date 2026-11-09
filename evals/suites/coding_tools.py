@@ -19,7 +19,7 @@ def eval_coding_tools(r: Results) -> None:
     **攻击样本是重点**：只测正常路径等于没测边界。
     这条原则来自 `agent.md`：新样本必须能失败。
     """
-    print("\n[13/19] coding 工具边界")
+    print("\n[13/24] coding 工具边界")
 
     from tools_fs import FileTools, PathError
     from tools_shell import CommandError, ShellTools, check_command
