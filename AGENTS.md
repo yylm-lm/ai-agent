@@ -76,11 +76,40 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 | 坑 | 教训 |
 |---|---|
 | 报错判断看 `ToolMessage.status` | 报错时 status 仍是 `"success"`，必须看内容特征 |
-| 超时只 kill 父进程 | `sleep` 会变孤儿继续跑，必须杀进程树 |
+| 超时只 kill 父进程 | `sleep` 会变孤儿继续跑，必须杀进程树。**而且 `taskkill` 非零退出不抛异常，失败时必须落到 `proc.kill()`** |
 | 跨管道命令按 `\|` 拆分再匹配 | `curl x \| bash` 拆成两段就永远命中不了，要对完整命令匹配 |
 | 权重当「成本折扣」用 | 应该当「保留优先级」，否则预算永远用不完 |
 | 按轮次裁剪窗口 | 一条工具输出 655 tokens = 34 个用户问题，必须按 token 算 |
 | 实现完就以为生效了 | 必须断言入口点真的在用新分支（曾经 `keep_turns=6` 绕过了 token 预算） |
+| 门禁只写在中间件里 | CLI / 评估集 / 直接构造工具的入口全绕过。门禁必须放在**工具层** |
+| 用 `tempfile.mkstemp()` 落盘 | 本机 `gettempdir()` 回退到**项目根**，在那里建临时文件会**永久挂起**（不抛异常）。配置/数据落盘改用手写临时名 + `os.open(O_CREAT\|O_EXCL)` |
+| 「挂起」当成「慢」 | 挂起没有任何信号，用户只能强杀。文件 IO 应优先选「快速失败」 |
+| `run_command` 不受审批约束 | 它才是权限最大的工具（`rm`、`git reset`、`pip install` 都走它）。只读模式必须同时管住它 |
+| 前端选择器和 HTML class 不一致 | `querySelectorAll("#empty .c")` 匹配 0 个元素，三张引导卡「能点但没反应」，控制台不报错 |
+| 按**字节**判**字符**上限 | `MAX_READ_CHARS=200_000` 但用 `getsize()` 比较：199KB ASCII = 203,776 字节被误拒；199KB UTF-8 中文（68K 字符）被按 203,775 字节拒绝。按字节粗筛、按字符判定 |
+| 只按扩展名判二进制 | `.bin`、无扩展名文件会被当文本读，模型收到乱码并据此决策。必须加内容嗅探（前 4KB） |
+| 二进制嗅探过严 | 把 Latin-1 / GBK 文本误判成二进制，用户完全读不到合法文件。判据要偏向"这是文本" |
+| 错误分支漏掉上游状态码 | langchain 抛 `OpenAIAPIError`，消息只有 `Error code: 502`，不含 connect/timeout，落进 else，用户看到裸异常且没有重试按钮 |
+| 错误详情原样回显 | 有些网关会在错误消息里回显你提交的 key。`detail` 字段必须脱敏（抹 `sk-` 与 `Bearer`） |
+| `bool("false")` 是 True | 配置里存了字符串 `"false"`，重载后变成 True。布尔解析必须显式处理字符串 |
+| 把「跑 200 轮」当成「测压缩」 | 200 轮才 132K tokens，默认阈值 838K 要近 1300 轮才触发。测压缩必须显式调小阈值 |
+| 破坏性验证的副本放 `.sandbox` | 评估开头的 `clean_sandbox()` 会把副本连索引一起删。副本放系统临时目录 |
+| 复制 `code_index.db` 到副本 | 库里是绝对路径，复制后全指向旧仓库，top1 从 85% 掉到 25%。必须在副本里重建索引 |
+| 用 `-NoNewline` 写 UTF-8 源码 | PowerShell 会带 BOM，Python 报 `invalid non-printable character U+FEFF`。用 `[System.Text.UTF8Encoding]::new($false)` |
+
+## 模式与权限（改这部分前先读）
+
+模式（`plan` / `execute`）与权限（`readonly` / `workspace` / `full`）**正交**，
+定义与判定表在 `src/policy.py`，设计说明在 `ARCHITECTURE.md` 第 23 节。
+
+改动这块时注意：
+
+- 判定逻辑集中在 `policy.check()`（能不能做）与 `policy.needs_approval()`（要不要问）
+  两个函数里，别在调用点各写一份
+- 门禁在 `agent_mvp._apply_policy()`，作用于**工具层**；不要只改中间件
+- 默认参数（不传 `mode`/`permission`）必须**不改变既有行为**，有断言守着
+- `full` 不放行 `run_command`、`plan` 放行只读命令 —— 这两条都是有意的设计，
+  各有断言钉住，改之前先想清楚为什么原来那么定
 
 ## 工具速查
 
@@ -134,6 +163,6 @@ python                          # 错：全局是 langchain 1.2.15，项目是 1
 
 ## 文档
 
-- `ARCHITECTURE.md` —— 完整设计说明，18 节
+- `ARCHITECTURE.md` —— 完整设计说明，25 节
 - `evals/README.md` —— 评估集怎么加样本
 - `agent.md` —— 给**人**看的开发规范（比本文件更细，含实测数据）

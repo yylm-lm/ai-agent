@@ -11,7 +11,7 @@ eeepowershell
 cd D:\game\study
 .\venv\Scripts\python.exe evals\run_evals.py
 eee
-期望 e全部通过：155/155e（如果已经做了批次 A，数字会更大——以实际为准）。
+期望 退出码 0（套件数会随批次推进而增加，**以实际为准**）。
 
 ---
 

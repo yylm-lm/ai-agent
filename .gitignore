@@ -1,24 +1,38 @@
+# Secrets / env
 .env
+
+# Python
 __pycache__/
+
+# SQLite databases and their WAL sidecar files
 *.db
-# SQLite WAL 模式的附属文件（agent.db-shm / agent.db-wal）
 *.db-shm
 *.db-wal
-# 运行时数据目录（checkpoint / 冷存储 / 滚动状态）
+
+# Runtime data dir (checkpoints / cold store / rolling state)
 .agent_data/
-# 本地模型缓存（约 1.1GB，embedding + 可选 reranker）
+
+# Local model cache (~1.1GB: embedding + optional reranker)
 .models/
+.hf_home/
+
+# IDE
 .idea/
+
+# Virtualenv
 venv/
-# PyInstaller 的中间产物与打包结果（发行包用 zip 分发，不入库）
+
+# PyInstaller intermediate output and build result
 build/
 dist/
 *.spec.bak
-# Hallmark 重设计的对照记录（before.txt / log.json 是可读的决策依据，保留）
+
+# Hallmark redesign reference screenshots (kept: before.txt / log.json)
 .hallmark/*.png
-# autopilot 的步骤状态（机器本地状态，不该入库）
+
+# Autopilot step state (machine-local, should not be committed)
 .autopilot_state.json
-# 退化验证用的沙箱副本（跑完自动清理；异常中断时可能残留）
+
+# Degradation-verification sandbox copies (auto-cleaned; may survive an
+# abnormal interruption)
 .sandbox/
-# HuggingFace 元数据缓存（cold_store 会把 HF_HOME 指到这里）
-.hf_home/

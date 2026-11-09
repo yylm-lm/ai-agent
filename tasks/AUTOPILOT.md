@@ -127,9 +127,30 @@ git log --oneline -20          # 看做了什么
 
 | 步骤 | 状态 | 提交 | 备注 |
 |---|---|---|---|
-| — | — | — | 待开始 |
+| B1 GitHub Actions | done | `6339ab0` | workflow 已建；**CI 未 push 过，未经真实运行验证** |
+| B2 证明能抓退化 | done | `382440a` | 见 `evals/checks/verify_regression_catches.py` |
+| B3 耗时监控 | done | 未提交 | 总耗时 + 90 秒软告警；阈值可用 `AGENT_EVAL_SLOW_SECONDS` 覆盖。<br>**验证方式和其他样本不同**：软告警不改退出码，所以「破坏→变红」抓不到它，<br>改用 `evals/checks/verify_slow_warning.py`（断言输出里有 `[慢]` 行） |
+| A1 AST 分块 | done | `716ad54` | `src/code_chunking.py` |
+| A2 代码索引 | done | `db32fbc` | `src/code_index.py`，22 文件 / 351 单元 |
+| A3 search_code 工具 | done | `c76d68e` | top1 85% / top3 100%，达标线 80% / 95% |
+| A4 检索质量评估 | done | 随 A3 | `suites/code_retrieval.py` |
+| A5 接入 app 与文档 | done | `218308b` | `ARCHITECTURE.md` 第 20 节 |
+| C1 ColdStore 并发 | done | 未提交 | 8 线程压测，`suites/concurrency.py` |
+| C2 RollingState 并发 | done | 未提交 | 同上；cursor 只推进一次 |
+| C3 大文件与边界 | done | 未提交 | `suites/limits.py`。**顺带修了两个真 bug**：<br>① 按字节判字符上限（199KB 中文被误拒）② 二进制文件被读成乱码 |
+| C4 长对话 200 轮 | done | 未提交 | `suites/long_conversation.py`。**实测 200 轮 = 132,840 tokens（664/轮）**，<br>默认阈值 838K 要近 1300 轮才触发 —— 所以必须显式用 50K 阈值测压缩 |
+| C5 错误路径 | done | 未提交 | `suites/error_paths.py`。**顺带修了一个真 bug**：<br>上游 `Error code: 502` 落进兜底分支，用户看到裸异常且没有重试按钮 |
+| D1 设置兼容 | done | 未提交 | `suites/settings_compat.py` + `settings_version=2`。<br>**策略钉死**：多字段丢弃、类型错误能转就转、转不了回退 |
+| D2 首次启动向导 | done | 未提交 | 无 key 时弹引导页（base_url/model/key 三项具体示例）；<br>「稍后再说」后本会话不再弹 |
+| D3 文档一致性 | done | `218308b` | `evals/checks/eval_docs.py`（已在 `run_evals.py` 调度里） |
+| D4 README 与卫生 | done | 未提交 | 已知限制逐条核对；`.gitignore` 改纯 ASCII |
 
 > 状态填：`done` / `skipped`（附原因）/ `blocked`（附原因）
+
+**关于「未提交」的说明**：C/D 两批改动（含 `policy.py`、`limits.py` 等新文件）
+目前都在工作区，尚未 `git commit`。原因：改动横跨前后端与评估集共 30+ 个文件，
+按项目规范应分小阶段提交；这些需要人工 review 后再按批次拆分。
+`.autopilot_state.json` 里也没有记录这几步（它是无人值守模式的产物）。
 
 ---
 
