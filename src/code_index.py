@@ -56,6 +56,12 @@ SKIP_DIRS = {
     #
     # 需要索引测试代码时传 include_tests=True。
     "tests", "test", "evals",
+    # 第三方依赖的 vendored 副本。
+    # 实测：项目根下多了一个带 vendor/pypdf 的子项目，
+    # 71 个文件里大半是第三方代码，把核心类挤出了 token 预算，
+    # 导致「骨架含核心类」断言失败。
+    # vendor 和 node_modules 同性质：拉进来的依赖，不是本项目代码。
+    "vendor", "third_party", "external",
 }
 
 # 检索默认返回几条。

@@ -36,3 +36,17 @@ dist/
 # Degradation-verification sandbox copies (auto-cleaned; may survive an
 # abnormal interruption)
 .sandbox/
+
+# 四级阅读器：从学校订阅库抓的真题 + 音频，只在本机用，不进版本库
+cet4-reader/data/audio/
+cet4-reader/data/raw/
+
+# 个人求职材料，不进版本库
+resume.md
+面试问答准备.md
+CAREER_PLAN.md
+简历-*.docx
+简历-*.pdf
+~$-*.docx
+scripts/build_resume_docx.py
+scripts/estimate_pages.py

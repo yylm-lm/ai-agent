@@ -57,6 +57,12 @@ SKIP_DIRS = {
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     "dist", "build", ".idea", ".vscode",
     "tests", "test", "evals",
+    # 第三方依赖的 vendored 副本。
+    # 实测：项目根下多了一个带 vendor/pypdf 的子项目，
+    # 71 个文件里大半是第三方代码，把核心类挤出了 token 预算，
+    # 导致「骨架含核心类」断言失败。
+    # vendor 和 node_modules 同性质：拉进来的依赖，不是本项目代码。
+    "vendor", "third_party", "external",
 }
 
 # 单文件大小上限（超过不解析，避免卡住）

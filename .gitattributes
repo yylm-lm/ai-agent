@@ -1,0 +1,22 @@
+# 统一行尾为 LF，避免跨机器/跨目录复制后出现「整个文件都变了」的假 diff。
+#
+# 背景：项目从 D:\game\study 复制到桌面后，git 把 LF 当成改动，
+# 导致 60 多个文件显示为「全文件重写」，实际内容一模一样。
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF，否则 cmd 解析可能出错
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件不做行尾转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.zip binary
+*.db binary
+*.onnx binary
