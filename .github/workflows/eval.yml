@@ -100,7 +100,7 @@ jobs:
       # 「评估变红」。抓不到就说明覆盖不足。
       - name: Verify the suite catches regressions
         shell: bash
-        run: python evals/verify_regression_catches.py
+        run: python evals/checks/verify_regression_catches.py
 
       # 失败时把完整输出留下来，否则只能看到最后几行。
       - name: Upload eval log
