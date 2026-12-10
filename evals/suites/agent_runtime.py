@@ -348,8 +348,14 @@ def eval_agent_runtime(r: Results) -> None:
         r.suite(".env 无重复赋值", raw_key_lines <= 1,
                 f"{raw_key_lines} 行")
     else:
-        # 没有 .env 是允许的（比如 CI），跳过而不是失败
+        # 没有 .env 是允许的（比如 CI），跳过而不是失败。
+        #
+        # **两条都要报**，不能只报一条：断言总数会随环境变化，
+        # README 里声明的是固定数字，于是「本地 266、CI 265」——
+        # 文档一致性检查把一个环境差异报成了文档错误。
+        # 跳过时仍然各自出一条通过记录，总数才是稳定的。
         r.suite(".env 结构完好", True, "未配置 .env（跳过）")
+        r.suite(".env 无重复赋值", True, "未配置 .env（跳过）")
 
     # --- 仓库根目录卫生：**占位，真正判定在 main() 收尾时** ---
     #
