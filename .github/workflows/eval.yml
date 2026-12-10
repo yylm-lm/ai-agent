@@ -9,6 +9,12 @@ on:
 
 jobs:
   evals:
+    # **必须设 PYTHONIOENCODING**：windows-latest runner 的默认编码是 cp1252，
+    # 而本项目所有脚本都用中文打印结果。没有这一行，
+    # `print("冻结阈值检查")` 会抛 UnicodeEncodeError，
+    # 看起来像「阈值检查失败」，实际是编码问题。
+    env:
+      PYTHONIOENCODING: utf-8
     # **必须 Windows**：tools_shell.py 要求 bash，且项目路径逻辑
     # 是按 Windows 写的（AGENT_WORKSPACE、taskkill 进程树等）。
     # Linux runner 上 Git Bash 不存在，_pick_shell() 会直接抛错。
