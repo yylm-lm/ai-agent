@@ -67,8 +67,10 @@ def main() -> int:
 
     env = dict(os.environ, AGENT_DATA_DIR=data, AGENT_WORKSPACE=ws)
     proc = subprocess.Popen(
-        [os.path.join(ROOT, "venv", "Scripts", "python.exe"),
-         os.path.join(ROOT, "server.py"),
+        # 用当前解释器 + src/server.py：CI 上没有 venv/，
+        # 且 server.py 在 src/ 下而不是仓库根。
+        [sys.executable,
+         os.path.join(ROOT, "src", "server.py"),
          "--port", str(port), "--no-browser"],
         cwd=ROOT, env=env,
         stdout=open(os.path.join(base_dir, "run.log"), "w",

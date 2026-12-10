@@ -17,34 +17,41 @@ import sys
 import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PY = os.path.join(REPO, "venv", "Scripts", "python.exe")
+# 用当前解释器，不硬编码 venv：CI 上没有 venv/ 目录，
+# 硬编码会让整个退化验证抛 FileNotFoundError。
+PY = sys.executable
 
 # 每一项： (名称, 文件, 原文, 替换成, 说明)
+#
+# **路径必须相对仓库根、且带 src/ 前缀。** 代码迁到 src/ 之后这里的
+# 相对路径没跟着改，于是四项全部 SKIP（报「文件不存在」），
+# 结果「抓到 0/0」——退化验证静默失效，而输出里只有 SKIP 一行。
+# 阈值也从 run_evals.py 搬到了 evals/support/thresholds.py。
 DEGRADATIONS = [
     (
         "热窗口退回 32768",
-        "context_manager.py",
+        "src/context_manager.py",
         "HOT_WINDOW_TOKENS = SUMMARIZE_AT_TOKENS",
         "HOT_WINDOW_TOKENS = 32_768",
         "历史退化：只给模型 3.1% 的上下文",
     ),
     (
         "放宽 top1 阈值",
-        "evals/run_evals.py",
+        "evals/support/thresholds.py",
         "RETRIEVAL_MIN_TOP1 = 1.0",
         "RETRIEVAL_MIN_TOP1 = 0.5",
         "作弊：让排序变差也能过",
     ),
     (
         "放宽向量距离门槛",
-        "cold_store.py",
+        "src/cold_store.py",
         "MIN_VECTOR_CONFIDENCE = 0.96",
         "MIN_VECTOR_CONFIDENCE = 2.0",
         "作弊：什么垃圾都算相关",
     ),
     (
         "关掉 read-before-edit 保护",
-        "tools_fs.py",
+        "src/tools/fs.py",
         "if existed and real not in self._read_files:",
         "if False:",
         "危险：允许盲写覆盖别人改过的文件",

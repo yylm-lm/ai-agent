@@ -98,9 +98,13 @@ print()
 print("=" * 70)
 print("③ 文档里的套件数")
 print("=" * 70)
+# 用 sys.executable 而不是硬编码 venv/Scripts/python.exe：
+# CI 上没有 venv 目录（依赖装在系统 Python 里），
+# 硬编码路径会让这一步抛 FileNotFoundError，
+# 而报错信息只有「The system cannot find the file specified」，
+# 看不出是「找不到解释器」还是「找不到脚本」。
 r = subprocess.run(
-    [os.path.join(REPO, "venv", "Scripts", "python.exe"),
-     os.path.join(REPO, "evals", "run_evals.py")],
+    [sys.executable, os.path.join(REPO, "evals", "run_evals.py")],
     cwd=REPO, capture_output=True, text=True, encoding="utf-8",
     errors="replace", timeout=1800)
 m = re.search(r"全部通过：(\d+)/(\d+)", r.stdout or "")
