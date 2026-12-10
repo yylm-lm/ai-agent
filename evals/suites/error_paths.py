@@ -83,12 +83,27 @@ def eval_error_paths(r: Results) -> None:
     # 所以断言检查的是「可读且可重试」，而不是死磕某个具体措辞。
     env = DeskEnv()
     try:
-        env.fake.push({"error": "connect"})
-        for _ in range(3):
+        # **必须把脚本填满，不能只推 4 条。**
+        #
+        # fake 服务的取脚本逻辑是：脚本空了就返回 {} —— 也就是一个
+        # 正常回复。原来的写法推 4 条 connect，靠「客户端重试次数恰好
+        # 消耗完这 4 条、第 5 次拿到默认响应」才产生 error 事件。
+        # 重试次数取决于客户端实现和机器速度：本地第 5 次落进 502 分支
+        # （有 error），GitHub Actions 上却直接成功返回（没有 error），
+        # 于是同一份代码在两个环境一个绿一个红。
+        #
+        # 填满脚本后，「这一轮一定会失败」变成确定性的，
+        # 断言强度不变，只是不再依赖重试次数。
+        for _ in range(50):
             env.fake.push({"error": "connect"})
         events = _events_of(env, "err-connect", "触发连接失败")
         errs = _errors(events)
         msg = str((errs[0] if errs else {}).get("message") or "")
+
+        # 先确认「确实产生了 error 事件」。没有事件时下面的可读性断言
+        # 只会打印空消息，看不出根因是「没报错」还是「报错了但不可读」。
+        if not errs:
+            r.fail(f"连接失败未产生 error 事件：{_kinds(events)}")
 
         # 可读 = 说清楚了「哪里出问题 + 下一步怎么做」，且不是我原来那种
         # 裸异常（`OpenAIAPIError: Error code: 502` 就没有任何中文解释）
