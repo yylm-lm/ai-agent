@@ -56,7 +56,7 @@ jobs:
         run: |
           python -c "
           import sys
-          sys.path.insert(0, '.')
+          sys.path.insert(0, 'src')
           import os, tempfile
           from cold_store import ColdStore
           st = ColdStore(os.path.join(tempfile.mkdtemp(), 'probe.db'))
@@ -71,7 +71,7 @@ jobs:
       # （「阈值被放宽」比「某条检索样本失败」好懂得多）。
       - name: Frozen thresholds
         shell: bash
-        run: python evals/guard_frozen.py
+        run: python evals/support/guard_frozen.py
 
       - name: Run eval suite
         shell: bash
@@ -82,7 +82,7 @@ jobs:
       # 塞进去会让日常评估时间翻倍。
       - name: Docs consistency
         shell: bash
-        run: python evals/eval_docs.py
+        run: python evals/checks/eval_docs.py
 
       # 退化验证：证明评估集**真的能抓住**问题。
       #
