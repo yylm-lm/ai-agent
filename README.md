@@ -1,7 +1,7 @@
 # AI Agent MVP — 工具调用型编码助手
 
 > 一个从零手写的 LangChain coding agent：用自然语言驱动代码读写、命令执行和
-> Git 操作。核心在**上下文管理**、**混合检索**与**离线评估体系**三块，不是又一个聊天框。
+> Git 操作。核心在**上下文管理**、**工具安全边界**、**混合检索**与**离线评估体系**四块，不是又一个聊天框。
 
 ![Python](https://img.shields.io/badge/Python-3.13-blue)
 ![LangChain](https://img.shields.io/badge/LangChain-1.4-green)
@@ -130,4 +130,4 @@ echo "DEEPSEEK_API_KEY=sk-你的key" > .env
 
 ## 关于这个项目的状态
 
-核心功能已完成，当前以学习复盘为主，不再迭代新功能。它是学习型项目，重点不在替代 Claude Code / Cursor，而在把上下文管理、工具安全边界、混合检索和离线评估四件事从零做一遍并验证。停下来的原因和提炼出的方法论记在 [ARCHIVE.md](ARCHIVE.md)。
+核心功能已完成，当前以学习复盘为主，不再迭代新功能。它是学习型项目，重点不在替代 Claude Code / Cursor，而在把上下文管理、工具安全边界、混合检索和离线评估四件事从零做一遍并验证。
